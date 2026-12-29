@@ -197,7 +197,11 @@ mod on_windows {
             assert_eq!(message, "Windows has no codec installed for this file");
         }
         assert!(decode_bytes(&[], None).is_err());
-        assert!(decode_bytes(&alpha_png()[..60], None).is_err());
+        // Windows' own PNG codec shows what it can of a cut-off file where others refuse it: either is fine,
+        // as long as nothing crashes and the picture has the size the header promised.
+        if let Ok(partial) = decode_bytes(&alpha_png()[..60], None) {
+            assert_eq!(partial.original_size, (37, 23));
+        }
         let missing = probe_file(&dir.0.join("missing.png"));
         assert!(matches!(&missing, Err(GlintError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound), "{missing:?}");
     }
