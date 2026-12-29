@@ -654,6 +654,8 @@ impl Settings {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     OpenFileDialog,
+    /// Pick a folder to browse: a plain folder, or a whole photo library such as a Google Photos export.
+    OpenFolder,
     OpenPath(PathBuf),
     Reload,
     Next,
@@ -728,6 +730,7 @@ impl Command {
         use Command::*;
         vec![
             OpenFileDialog,
+            OpenFolder,
             Reload,
             Save,
             SaveAs,
@@ -804,6 +807,7 @@ impl Command {
         use Command::*;
         match self {
             OpenFileDialog => "open",
+            OpenFolder => "open_folder",
             OpenPath(_) => "open_path",
             Reload => "reload",
             Next => "next",
@@ -886,6 +890,7 @@ impl Command {
         use Command::*;
         match self {
             OpenFileDialog => "Open…",
+            OpenFolder => "Open folder…",
             OpenPath(_) => "Open file",
             Reload => "Reload",
             Next => "Next image",
@@ -963,7 +968,7 @@ impl Command {
     pub fn group(&self) -> &'static str {
         use Command::*;
         match self {
-            OpenFileDialog | OpenPath(_) | Reload | Save | SaveAs | CopyTo | MoveTo | BatchConvert | Print | Delete | Rename | ShowInExplorer
+            OpenFileDialog | OpenFolder | OpenPath(_) | Reload | Save | SaveAs | CopyTo | MoveTo | BatchConvert | Print | Delete | Rename | ShowInExplorer
             | OpenWith | SetWallpaper => "File",
             Next | Prev | First | Last | GoTo(_) | ToggleSlideshow | SetSort(_) | ToggleSortOrder | SetRating(_) | Reject => "Browse",
             ZoomIn | ZoomOut | ZoomFit | ZoomFill | ZoomActual | ToggleFullscreen | ToggleFilmstrip | ToggleInfo

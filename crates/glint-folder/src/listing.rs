@@ -82,6 +82,11 @@ impl Listing {
         Self::sorted(dir, entries, sort, ascending)
     }
 
+    /// A listing of files gathered elsewhere (a whole photo library, say), sorted like any other.
+    pub fn from_entries(dir: PathBuf, entries: Vec<FileEntry>, sort: SortKey, ascending: bool) -> Self {
+        Self::sorted(dir, entries, sort, ascending)
+    }
+
     /// Number of files.
     pub fn len(&self) -> usize {
         self.entries.len()

@@ -75,6 +75,7 @@ fn default_chords(command: &Command) -> &'static [&'static str] {
     use Command::*;
     match command {
         OpenFileDialog => &["Ctrl+O"],
+        OpenFolder => &["Ctrl+Shift+O"],
         Reload => &["F5"],
         Save => &["Ctrl+S"],
         SaveAs => &["Ctrl+Shift+S"],

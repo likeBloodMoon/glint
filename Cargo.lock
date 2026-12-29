@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "glint"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -1432,6 +1432,7 @@ dependencies = [
  "glint-settings",
  "glint-shellreg",
  "glint-slideshow",
+ "glint-takeout",
  "glint-thumbs",
  "glint-ui-adjust",
  "glint-ui-canvas",
@@ -1451,14 +1452,14 @@ dependencies = [
 
 [[package]]
 name = "glint-adjust"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
 ]
 
 [[package]]
 name = "glint-anim"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "image",
@@ -1466,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "glint-archive"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "glint-core",
@@ -1477,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "glint-batch"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "glint-decode",
@@ -1489,21 +1490,21 @@ dependencies = [
 
 [[package]]
 name = "glint-cache"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "glint-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
 ]
 
 [[package]]
 name = "glint-clipboard"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arboard",
  "glint-core",
@@ -1512,14 +1513,14 @@ dependencies = [
 
 [[package]]
 name = "glint-color"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "moxcms",
 ]
 
 [[package]]
 name = "glint-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1527,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "glint-dds"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bcdec_rs",
  "glint-core",
@@ -1535,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "glint-decode"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-color",
  "glint-core",
@@ -1552,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "glint-edit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "image",
@@ -1561,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "glint-extra"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "glint-core",
@@ -1576,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "glint-fileops"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "trash",
@@ -1585,14 +1586,14 @@ dependencies = [
 
 [[package]]
 name = "glint-folder"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
 ]
 
 [[package]]
 name = "glint-keymap"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1600,11 +1601,11 @@ dependencies = [
 
 [[package]]
 name = "glint-loader"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "glint-meta"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "kamadak-exif",
@@ -1612,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "glint-pages"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "glint-edit",
@@ -1622,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "glint-pjpeg"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "image",
  "zune-core",
@@ -1631,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "glint-raw"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "image",
@@ -1639,14 +1640,14 @@ dependencies = [
 
 [[package]]
 name = "glint-resize"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
 ]
 
 [[package]]
 name = "glint-settings"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "serde",
@@ -1655,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "glint-shellreg"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "windows-sys 0.59.0",
@@ -1664,11 +1665,21 @@ dependencies = [
 
 [[package]]
 name = "glint-slideshow"
-version = "0.4.0"
+version = "0.5.0"
+
+[[package]]
+name = "glint-takeout"
+version = "0.5.0"
+dependencies = [
+ "flate2",
+ "glint-core",
+ "serde_json",
+ "zip",
+]
 
 [[package]]
 name = "glint-thumbs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "image",
@@ -1677,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-adjust"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1685,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-canvas"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1693,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-compare"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1702,14 +1713,14 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-crop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "glint-ui-dialogs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "glint-batch",
@@ -1718,21 +1729,21 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-filmstrip"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "glint-ui-gallery"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "glint-ui-infopanel"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1740,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-palette"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1748,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-theme"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1757,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-toolbar"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1765,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "glint-wic"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
  "glint-edit",
@@ -1775,7 +1786,7 @@ dependencies = [
 
 [[package]]
 name = "glint-xmp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glint-core",
 ]

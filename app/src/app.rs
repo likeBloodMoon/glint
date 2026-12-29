@@ -62,6 +62,8 @@ struct Shared {
     /// Instant stand-ins for the image being opened, sent before its full decode starts.
     preview_tx: mpsc::Sender<PreviewMsg>,
     ctx: egui::Context,
+    /// Album names of each photo of the Google Photos export being browsed.
+    albums: std::sync::Mutex<Arc<HashMap<PathBuf, String>>>,
 }
 
 /// What a worker knows about an image within a millisecond or two of being asked for it.
@@ -98,7 +100,7 @@ impl Early {
             let started = Instant::now();
             let job = catch_unwind(|| {
                 let meta = glint_meta::read_metadata(&file).unwrap_or_default();
-                full_job(&file, 16384, FIT_SIDE_DEFAULT, &meta)
+                full_job(&file, 16384, FIT_SIDE_DEFAULT, &meta, None)
             })
             .unwrap_or_else(|_| Job::Failed("the decoder crashed on this file".to_owned()));
             let _ = tx.send((job, started.elapsed().as_secs_f32() * 1000.0));
@@ -149,6 +151,12 @@ enum Done {
     /// An archive is fully unpacked, or could not be.
     Archive { name: String, result: Result<glint_archive::Unpacked, String> },
     Anim { path: PathBuf, anim: Option<Animation> },
+    /// What unpacking a Google Photos export would involve.
+    TakeoutPlan(Result<glint_takeout::ImportPlan, String>),
+    /// A Google Photos export was unpacked (or the unpacking stopped).
+    TakeoutImported(Result<glint_takeout::ImportReport, String>),
+    /// A Google Photos export was read from disk.
+    Library { result: Result<glint_takeout::Library, String>, dir: PathBuf },
     /// Another page of the file on screen was decoded.
     Page { path: PathBuf, page: usize, result: Result<Box<Full>, String>, ms: f32 },
     Edit { generation: u64, path: Option<PathBuf>, image: ImageData, color: egui::ColorImage },
@@ -315,7 +323,8 @@ fn decode_job(path: &Path, priority: Priority, shared: &Shared) -> Job {
     if priority == Priority::Current {
         send_preview(path, &meta, shared);
     }
-    full_job(path, shared.max_side.load(Ordering::Relaxed), shared.fit_side.load(Ordering::Relaxed), &meta)
+    let albums = shared.albums.lock().ok().and_then(|map| map.get(path).cloned());
+    full_job(path, shared.max_side.load(Ordering::Relaxed), shared.fit_side.load(Ordering::Relaxed), &meta, albums)
 }
 
 /// Tell the UI how big the image is and hand it the camera's embedded preview, so something is on
@@ -331,7 +340,7 @@ fn send_preview(path: &Path, meta: &glint_meta::Metadata, shared: &Shared) {
     }
 }
 
-fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metadata) -> Job {
+fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metadata, albums: Option<String>) -> Job {
     let opts = DecodeOptions { max_dimension: Some(max_side), ..Default::default() };
     match glint_decode::decode_file(path, &opts) {
         Ok(d) => {
@@ -346,6 +355,12 @@ fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metada
             if pages > 1 {
                 rows.push(("Pages".to_owned(), pages.to_string()));
             }
+            // A picture from a Google Photos export has a small file next to it with what Google knew.
+            let mut gps = meta.gps;
+            if let Some(details) = glint_takeout::details_for(path) {
+                gps = gps.or(details.location);
+                google_rows(&mut rows, &details, albums.or_else(|| folder_name(path)));
+            }
             let (image, color, fit) = pack(d.image, never_clear, fit_side);
             Job::Full(Box::new(Full {
                 image,
@@ -356,13 +371,71 @@ fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metada
                 original_size: d.original_size,
                 animated: can_animate && glint_anim::is_animated(path),
                 rows,
-                gps: meta.gps,
+                gps,
                 profile,
                 converted,
                 pages,
             }))
         }
         Err(e) => Job::Failed(e.to_string()),
+    }
+}
+
+/// What Google Photos knew about a picture, for the info panel.
+fn google_rows(rows: &mut Vec<(String, String)>, details: &glint_takeout::Details, albums: Option<String>) {
+    // The camera's own date, when the file has one, is already listed and is in local time.
+    let dated = rows.iter().any(|(label, _)| label == "Taken");
+    let mut push = |label: &str, text: String| rows.push((label.to_owned(), text));
+    if let Some(text) = details.taken.filter(|_| !dated).and_then(utc_text) {
+        push("Taken", text);
+    }
+    if let Some(text) = &details.description {
+        push("Description", text.clone());
+    }
+    if !details.people.is_empty() {
+        push("People", details.people.join(", "));
+    }
+    if let Some(albums) = albums {
+        push("Album", albums);
+    }
+    if details.favorite {
+        push("Favourite", "Yes".to_owned());
+    }
+    push("From", "Google Photos export".to_owned());
+}
+
+fn folder_name(path: &Path) -> Option<String> {
+    Some(path.parent()?.file_name()?.to_string_lossy().into_owned())
+}
+
+/// A point in time as "2025-06-14 10:15 UTC".
+fn utc_text(time: SystemTime) -> Option<String> {
+    let secs = i64::try_from(time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs()).ok()?;
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Days since 1970 to a calendar date (proleptic Gregorian), counted from 1 March of year 0.
+    let z = days + 719_468;
+    let (era, day_of_era) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    Some(format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", rest / 3_600, rest % 3_600 / 60))
+}
+
+/// "1 photo", "26 photos".
+fn counted(n: usize, thing: &str) -> String {
+    format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "7.4 GB", "512 MB": sizes as people say them.
+fn size_text(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1000.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{:.0} MB", mb.max(1.0))
     }
 }
 
@@ -636,6 +709,25 @@ struct Current {
     /// Page the user asked for; differs from `page` while it is being decoded.
     page_wanted: usize,
     page_busy: bool,
+}
+
+/// A Google Photos export zip was opened: what to do with it is asked before anything is unpacked.
+struct TakeoutPrompt {
+    /// The zip that was opened.
+    opened: PathBuf,
+    /// It and the other parts of the same export found beside it.
+    parts: Vec<PathBuf>,
+    plan: Option<Result<glint_takeout::ImportPlan, String>>,
+    dest: PathBuf,
+    fix_dates: bool,
+}
+
+/// A Google Photos export is being unpacked or read.
+struct TakeoutRun {
+    unpacking: bool,
+    done: Arc<std::sync::atomic::AtomicU64>,
+    total: Arc<std::sync::atomic::AtomicU64>,
+    stop: Arc<AtomicBool>,
 }
 
 /// Two pictures side by side under one camera.
@@ -918,6 +1010,10 @@ pub struct App {
     listing: Listing,
     /// The listing is a hand-picked set of files (drop or command line), not a folder.
     explicit: bool,
+    /// The listing is a whole Google Photos export, in the order its photos were taken.
+    library: bool,
+    takeout_prompt: Option<TakeoutPrompt>,
+    takeout_run: Option<TakeoutRun>,
     index: usize,
     watcher: Option<Watcher>,
     loader: Loader<Job>,
@@ -1028,6 +1124,7 @@ impl App {
             max_side: AtomicU32::new(8192),
             thumb_need: AtomicU32::new(120),
             fit_side: AtomicU32::new(FIT_SIDE_DEFAULT),
+            albums: Default::default(),
             preview_tx,
             ctx: ctx.clone(),
         });
@@ -1095,6 +1192,9 @@ impl App {
             dir: 0,
             listing: Listing::empty(),
             explicit: false,
+            library: false,
+            takeout_prompt: None,
+            takeout_run: None,
             index: 0,
             watcher: None,
             loader,
@@ -1183,9 +1283,137 @@ impl App {
 
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         if path.is_file() && glint_archive::is_archive(path) {
+            if glint_takeout::is_export_zip(path) {
+                return self.takeout_ask(ctx, path);
+            }
             return self.open_archive(ctx, path);
         }
+        if path.is_dir() {
+            let roots = glint_takeout::find_roots(path);
+            if !roots.is_empty() {
+                return self.open_library(ctx, roots, path.to_path_buf());
+            }
+        }
         self.open_plain(ctx, path, true);
+    }
+
+    /// A Google Photos export still in its zip files: ask where to unpack it.
+    fn takeout_ask(&mut self, ctx: &egui::Context, zip: &Path) {
+        if self.takeout_run.is_some() {
+            return self.toasts.push(ToastKind::Info, "Still busy with a Google Photos export");
+        }
+        let parts = glint_takeout::sibling_parts(zip);
+        let dest = zip.parent().unwrap_or(Path::new("")).join("Google Photos");
+        self.takeout_prompt =
+            Some(TakeoutPrompt { opened: zip.to_path_buf(), parts: parts.clone(), plan: None, dest, fix_dates: true });
+        let (tx, ctx) = (self.done_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let plan = catch_unwind(|| glint_takeout::plan_import(&parts).map_err(|e| e.to_string()))
+                .unwrap_or_else(|_| Err("these files could not be read".to_owned()));
+            let _ = tx.send(Done::TakeoutPlan(plan));
+            ctx.request_repaint();
+        });
+    }
+
+    fn takeout_import(&mut self, ctx: &egui::Context, prompt: TakeoutPrompt) {
+        let run = TakeoutRun { unpacking: true, done: Default::default(), total: Default::default(), stop: Default::default() };
+        let (done, total, stop) = (run.done.clone(), run.total.clone(), run.stop.clone());
+        self.takeout_run = Some(run);
+        let (tx, ctx) = (self.done_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut progress = |at: glint_takeout::ImportProgress| {
+                done.store(at.bytes_done, Ordering::Relaxed);
+                total.store(at.bytes_total, Ordering::Relaxed);
+                ctx.request_repaint_after(Duration::from_millis(200));
+                !stop.load(Ordering::Relaxed)
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                glint_takeout::import(&prompt.parts, &prompt.dest, prompt.fix_dates, &mut progress).map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err("something went wrong while unpacking".to_owned()));
+            let stopped = stop.load(Ordering::Relaxed);
+            let result = result.map_err(|e| {
+                if stopped {
+                    format!("Stopped. What was unpacked so far is in {}; unpack again to finish it.", prompt.dest.display())
+                } else {
+                    format!("Could not unpack the export: {e}")
+                }
+            });
+            let _ = tx.send(Done::TakeoutImported(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Read a whole Google Photos export in the background and browse it as one library.
+    fn open_library(&mut self, ctx: &egui::Context, roots: Vec<PathBuf>, dir: PathBuf) {
+        if self.takeout_run.is_some() {
+            return self.toasts.push(ToastKind::Info, "Still busy with a Google Photos export");
+        }
+        let run = TakeoutRun { unpacking: false, done: Default::default(), total: Default::default(), stop: Default::default() };
+        let (done, stop) = (run.done.clone(), run.stop.clone());
+        self.takeout_run = Some(run);
+        let (tx, ctx) = (self.done_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut progress = |files: usize| {
+                done.store(files as u64, Ordering::Relaxed);
+                ctx.request_repaint_after(Duration::from_millis(200));
+                !stop.load(Ordering::Relaxed)
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| glint_takeout::scan(&roots, &mut progress).map_err(|e| e.to_string())))
+                .unwrap_or_else(|_| Err("something went wrong while reading the export".to_owned()));
+            let result = result.map_err(|e| if stop.load(Ordering::Relaxed) { String::new() } else { e });
+            let _ = tx.send(Done::Library { result, dir });
+            ctx.request_repaint();
+        });
+    }
+
+    /// The export has been read: show every photo once, in the order they were taken.
+    fn show_library(&mut self, ctx: &egui::Context, library: glint_takeout::Library, dir: PathBuf) {
+        if library.photos.is_empty() {
+            return self.toasts.push(ToastKind::Error, "No pictures were found in this Google Photos export");
+        }
+        let mut albums = HashMap::new();
+        let entries = library
+            .photos
+            .iter()
+            .map(|photo| {
+                if !photo.albums.is_empty() {
+                    albums.insert(photo.path.clone(), photo.albums.join(", "));
+                }
+                glint_core::FileEntry {
+                    path: photo.path.clone(),
+                    name: file_name(&photo.path),
+                    size: photo.size,
+                    // The date that matters is when the photo was taken; the file's own is the export's.
+                    modified: photo.taken.or(photo.modified),
+                    format: ImageFormat::from_path(&photo.path),
+                }
+            })
+            .collect();
+        if let Ok(mut shared) = self.shared.albums.lock() {
+            *shared = Arc::new(albums);
+        }
+        let ascending = self.settings.sort_ascending;
+        let listing = Listing::from_entries(dir, entries, glint_core::SortKey::Modified, ascending);
+        // Land on the newest photo, the way Google Photos opens.
+        let newest = if ascending { listing.len() - 1 } else { 0 };
+        // Leaving an earlier library must not wipe the album names just set.
+        self.library = false;
+        self.set_listing(ctx, listing, newest, true);
+        self.library = true;
+        self.crop = None;
+        self.gallery_open = true;
+        self.gallery_focus = newest;
+        self.slideshow.stop();
+        let (photos, albums) = (counted(library.photos.len(), "photo"), counted(library.albums.len(), "album"));
+        let mut text = format!("Google Photos export: {photos} in {albums}, by date taken");
+        if library.duplicates > 0 {
+            text.push_str(&format!(". {} shown once", counted(library.duplicates, "album copy").replace("copys", "copies")));
+        }
+        if library.videos > 0 {
+            text.push_str(&format!(". {} not shown", counted(library.videos, "video")));
+        }
+        self.toasts.push(ToastKind::Success, text);
     }
 
     /// Open a picture or folder; `remember` puts a picture on the recent list.
@@ -1269,6 +1497,11 @@ impl App {
     fn set_listing(&mut self, ctx: &egui::Context, listing: Listing, index: usize, explicit: bool) {
         self.watcher = (!explicit).then(|| Watcher::new(&listing.dir));
         self.explicit = explicit;
+        if std::mem::take(&mut self.library) {
+            if let Ok(mut albums) = self.shared.albums.lock() {
+                *albums = Default::default();
+            }
+        }
         self.listing = listing;
         self.listing_changed();
         self.thumb_failed.clear();
@@ -2122,6 +2355,39 @@ impl App {
                     }
                 }
                 Done::Page { path, page, result, ms } => self.show_page(ctx, &path, page, result, ms),
+                Done::TakeoutPlan(plan) => {
+                    if let Some(prompt) = &mut self.takeout_prompt {
+                        prompt.plan = Some(plan);
+                    }
+                }
+                Done::TakeoutImported(result) => {
+                    self.takeout_run = None;
+                    match result {
+                        Ok(report) => {
+                            let mut text = format!("Unpacked {}", counted(report.files, "file"));
+                            if report.already_there > 0 {
+                                text.push_str(&format!(", {} were already there", report.already_there));
+                            }
+                            if report.failed > 0 {
+                                text.push_str(&format!(", {} could not be read", report.failed));
+                            }
+                            let kind = if report.failed > 0 { ToastKind::Info } else { ToastKind::Success };
+                            self.toasts.push(kind, text);
+                            let roots = glint_takeout::find_roots(&report.root);
+                            let roots = if roots.is_empty() { vec![report.root.clone()] } else { roots };
+                            self.open_library(ctx, roots, report.root);
+                        }
+                        Err(text) => self.toasts.push(ToastKind::Error, text),
+                    }
+                }
+                Done::Library { result, dir } => {
+                    self.takeout_run = None;
+                    match result {
+                        Ok(library) => self.show_library(ctx, library, dir),
+                        Err(text) if text.is_empty() => {}
+                        Err(text) => self.toasts.push(ToastKind::Error, format!("Could not read the export: {text}")),
+                    }
+                }
                 Done::Anim { path, anim } => {
                     let Some(cur) = self.current.as_mut().filter(|c| c.path.as_deref() == Some(path.as_path())) else {
                         continue;
@@ -2491,6 +2757,12 @@ impl App {
             OpenFileDialog => {
                 let dir = (!self.listing.dir.as_os_str().is_empty()).then_some(self.listing.dir.as_path());
                 if let Some(path) = crate::native::pick_image(dir) {
+                    self.open_path(ctx, &path);
+                }
+            }
+            OpenFolder => {
+                let dir = (!self.listing.dir.as_os_str().is_empty()).then_some(self.listing.dir.as_path());
+                if let Some(path) = crate::native::pick_folder(dir, "Folder to browse") {
                     self.open_path(ctx, &path);
                 }
             }
@@ -3235,7 +3507,7 @@ impl App {
                 is_animated: settled.is_some_and(|c| c.player.is_some()),
                 animation_playing: settled.and_then(|c| c.player.as_ref()).is_some_and(|p| p.is_playing()),
                 dirty: settled.is_some_and(|c| c.dirty()),
-                sort: self.settings.sort,
+                sort: if self.library { self.listing.sort } else { self.settings.sort },
                 sort_ascending: self.settings.sort_ascending,
                 theme: self.settings.theme,
                 background: self.settings.background,
@@ -3338,7 +3610,8 @@ impl App {
                     file_name: &cur.name,
                     path: cur.path.as_deref().unwrap_or(Path::new("")),
                     file_size: cur.file_size,
-                    modified: cur.modified,
+                    // In a Google Photos library the listing carries the day the photo was taken, shown as "Taken" below.
+                    modified: cur.modified.filter(|_| !self.library),
                     dimensions: Some((w, h)),
                     format_name: cur.slot.format.name(),
                     decode_ms: (cur.slot.decode_ms > 0.0).then_some(cur.slot.decode_ms),
@@ -3570,10 +3843,11 @@ impl App {
     /// A small note in the corner while a conversion or an archive is being worked on in the background.
     fn background_badge(&mut self, ctx: &egui::Context) {
         let converting = self.batch_run.as_ref().map(|(done, total, _)| (done.load(Ordering::Relaxed), *total));
-        if converting.is_none() && self.unpacking.is_none() {
+        if converting.is_none() && self.unpacking.is_none() && self.takeout_run.is_none() {
             return;
         }
         let mut stop = false;
+        let mut stop_export = false;
         egui::Area::new(egui::Id::new("background-work"))
             .anchor(egui::Align2::RIGHT_TOP, [-12.0, 52.0])
             .order(egui::Order::Foreground)
@@ -3592,11 +3866,120 @@ impl App {
                             stop = ui.button("Stop").clicked();
                         });
                     }
+                    if let Some(run) = &self.takeout_run {
+                        let (done, total) = (run.done.load(Ordering::Relaxed), run.total.load(Ordering::Relaxed));
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(match (run.unpacking, total) {
+                                (true, 0) => "Unpacking Google Photos export".to_owned(),
+                                (true, _) => format!("Unpacking Google Photos export  {} of {}", size_text(done), size_text(total)),
+                                (false, _) => format!("Reading Google Photos export  {done} files"),
+                            });
+                            stop_export = ui.button("Stop").clicked();
+                        });
+                    }
                 });
             });
         if stop {
             if let Some((_, _, switch)) = &self.batch_run {
                 switch.store(true, Ordering::Relaxed);
+            }
+        }
+        if stop_export {
+            if let Some(run) = &self.takeout_run {
+                run.stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The question asked when a Google Photos export zip is opened.
+    fn takeout_window(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &mut self.takeout_prompt else { return };
+        enum Choice {
+            Unpack,
+            LookInside,
+            PickFolder,
+            Cancel,
+        }
+        let mut choice = None;
+        egui::Window::new("Google Photos export")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                let name = file_name(&prompt.opened);
+                match prompt.parts.len() {
+                    0 | 1 => ui.label(name),
+                    n => ui.label(format!("{name} and {} more part{} found next to it", n - 1, if n == 2 { "" } else { "s" })),
+                };
+                match &prompt.plan {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Looking inside…");
+                        });
+                    }
+                    Some(Ok(plan)) => {
+                        let mut text = counted(plan.photos, "picture file");
+                        if plan.videos > 0 {
+                            text.push_str(&format!(", {}", counted(plan.videos, "video")));
+                        }
+                        ui.label(format!("{text}, {} to unpack", size_text(plan.bytes)));
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, format!("Could not read it: {e}"));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label("Unpack to");
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(prompt.dest.display().to_string()).monospace()).truncate());
+                });
+                if ui.button("Choose another folder…").clicked() {
+                    choice = Some(Choice::PickFolder);
+                }
+                ui.add_space(4.0);
+                ui.checkbox(&mut prompt.fix_dates, "Set each file's date to when the photo was taken");
+                ui.add_space(4.0);
+                ui.weak("All parts are merged into one folder per album. The zip files are not changed.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ready = matches!(prompt.plan, Some(Ok(_)));
+                    if ui.add_enabled(ready, egui::Button::new("Unpack and open")).clicked() {
+                        choice = Some(Choice::Unpack);
+                    }
+                    if ui.button("Only look inside this zip").clicked() {
+                        choice = Some(Choice::LookInside);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            choice = Some(Choice::Cancel);
+        }
+        match choice {
+            None => {}
+            Some(Choice::PickFolder) => {
+                let start = prompt.dest.parent().map(Path::to_path_buf);
+                if let Some(folder) = crate::native::pick_folder(start.as_deref(), "Folder for the Google Photos export") {
+                    if let Some(prompt) = &mut self.takeout_prompt {
+                        prompt.dest = folder;
+                    }
+                }
+            }
+            Some(Choice::Cancel) => self.takeout_prompt = None,
+            Some(Choice::LookInside) => {
+                if let Some(prompt) = self.takeout_prompt.take() {
+                    self.open_archive(ctx, &prompt.opened);
+                }
+            }
+            Some(Choice::Unpack) => {
+                if let Some(prompt) = self.takeout_prompt.take() {
+                    self.takeout_import(ctx, prompt);
+                }
             }
         }
     }
@@ -3606,6 +3989,7 @@ impl App {
             || self.rename.is_some()
             || self.resize.is_some()
             || self.batch.is_some()
+            || self.takeout_prompt.is_some()
             || !self.pending_delete.is_empty()
             || self.confirm_save.is_some()
             || self.confirm_close
@@ -3733,6 +4117,7 @@ impl App {
                 }
             }
         }
+        self.takeout_window(ctx);
         match self.batch.as_mut().map(|(_, dialog)| dialog.show(ctx)) {
             None | Some(BatchResult::Pending) => {}
             Some(BatchResult::Cancelled) => self.batch = None,

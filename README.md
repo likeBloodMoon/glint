@@ -17,7 +17,7 @@ Glint opens the picture you double-clicked and gets out of the way. The next pic
 when you press the arrow key, RAW files browse as fast as JPEGs, and everything a photo folder needs
 (cull, compare, crop, rotate, rate, move) is one key away.
 
-> Working title, version 0.4. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
+> Working title, version 0.5. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
 
 ## Why it is fast
 
@@ -110,6 +110,26 @@ powershell -ExecutionPolicy Bypass -File tools\bench.ps1 -Image C:\Photos\IMG_00
 - Colour management: pictures with an embedded wide-gamut profile (Display P3, Adobe RGB, ProPhoto) are
   converted to sRGB instead of looking dull
 
+**Google Photos exports**
+
+Google Takeout hands your library back as a pile of zip parts, with every album as a separate copy,
+file dates set to the day of the export, and the real details in small JSON files with unpredictable
+names. Glint picks that up as it is:
+
+- Open one of the `takeout-…-001.zip` files (drag it onto Glint, or <kbd>Ctrl</kbd>+<kbd>O</kbd>). Glint
+  finds the other parts next to it and offers to unpack them all into one folder per album, with each
+  file's date set to the day the photo was taken. The zip files are not changed, and running it again
+  after an interruption carries on where it stopped
+- Or open a folder you already extracted (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>, or drag it):
+  the `Takeout` folder, the `Google Photos` folder inside it, or a folder holding several extracted parts
+- Either way you get the whole library in one grid, in the order the photos were taken, each photo once
+  even when it sits in a year folder and three albums; an edited photo shows its edited version
+- The info panel shows what Google knew: date taken (also for screenshots and chat pictures that carry no
+  date of their own), description, people, albums, favourite, and the place on the map
+- Videos are unpacked with everything else but not shown; Glint is a picture viewer
+
+![Opening a Google Photos export](docs/screenshots/google-photos.png)
+
 **Formats**
 
 | | |
@@ -140,6 +160,7 @@ When Windows has no codec for a HEIC or AVIF file, Glint says which free Microso
 | Copy / move to folder | <kbd>F8</kbd> / <kbd>F7</kbd> |
 | Convert / resize many | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> |
 | Print | <kbd>Ctrl</kbd>+<kbd>P</kbd> |
+| Open a folder or photo library | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> |
 | Next / previous page or frame | <kbd>.</kbd> / <kbd>,</kbd> |
 | Rotate / flip | <kbd>R</kbd>, <kbd>Shift</kbd>+<kbd>R</kbd> / <kbd>H</kbd>, <kbd>V</kbd> |
 | Crop / resize | <kbd>C</kbd> (Enter applies, Esc cancels) / <kbd>Ctrl</kbd>+<kbd>R</kbd> |
@@ -172,7 +193,7 @@ settings, command list). Every other crate does one job and depends only on core
 
 | Engine | Windows integration | UI (egui) |
 |---|---|---|
-| decode, pjpeg (row index for multi-core JPEG), pages (multi-page TIFF), dds, raw, extra (JPEG XL, SVG, PSD), wic (Windows codecs), color, anim, meta, xmp, folder, archive, cache, loader, thumbs, resize, edit, adjust, batch | fileops, clipboard, shellreg, cli, settings, keymap, slideshow | ui-theme, ui-toolbar, ui-canvas, ui-compare, ui-crop, ui-gallery, ui-filmstrip, ui-infopanel, ui-adjust, ui-dialogs, ui-palette |
+| decode, pjpeg (row index for multi-core JPEG), pages (multi-page TIFF), dds, raw, extra (JPEG XL, SVG, PSD), wic (Windows codecs), color, anim, meta, xmp, folder, archive, takeout (Google Photos exports), cache, loader, thumbs, resize, edit, adjust, batch | fileops, clipboard, shellreg, cli, settings, keymap, slideshow | ui-theme, ui-toolbar, ui-canvas, ui-compare, ui-crop, ui-gallery, ui-filmstrip, ui-infopanel, ui-adjust, ui-dialogs, ui-palette |
 
 Dependencies: eframe/egui 0.31, image 0.25, zune-jpeg, bcdec_rs, jxl-oxide, resvg, psd, moxcms, kamadak-exif,
 zip, sevenz-rust2, tiff, arboard, trash, rfd, winreg, windows, windows-sys, serde; embed-resource at build time for the icon,
@@ -201,6 +222,11 @@ though, has only been measured on a 2-core machine, where it gains little (24 MP
 take the multi-core path from 3 threads up; that threshold is an estimate too.
 
 Printing hands the picture to Windows' print window and has not been tried on a real printer yet.
+
+Google Photos exports are tested against exports built to the format as other tools document it (every
+sidecar naming variant known, split albums, duplicates, edited copies), not yet against a real export
+from a real account. If yours trips it up, an issue with the folder listing (names only) is enough to
+fix it.
 
 Not yet tested on real Windows hardware: launch and browsing times (use the benchmark above), HEIC / AVIF /
 RAW development through Windows codecs, the Recycle Bin, Explorer integration, HiDPI scaling and
