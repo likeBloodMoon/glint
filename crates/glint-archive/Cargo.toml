@@ -1,0 +1,12 @@
+[package]
+name = "glint-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-core.workspace = true
+glint-folder = { path = "../glint-folder" }
+# Not used directly: picks the pure-Rust inflate for `zip`, which leaves the choice of backend open.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

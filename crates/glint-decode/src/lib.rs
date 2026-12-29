@@ -4,6 +4,9 @@ mod color;
 mod jpeg;
 mod more;
 mod pixels;
+mod pool;
+
+pub use pool::recycle;
 
 use color::Profile;
 use glint_core::{GlintError, ImageData, ImageFormat, Orientation, Result};

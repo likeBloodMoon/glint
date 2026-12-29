@@ -120,7 +120,7 @@ impl ToolbarState<'_> {
         let comparing = self.compare_active && !self.gallery_active;
         match cmd {
             SetRating(_) => return self.rating.is_some(),
-            Reject => return self.count > 0 && !cropping,
+            Reject | BatchConvert => return self.count > 0 && !cropping,
             ToggleCompare => return !self.gallery_active && !cropping && (self.count > 1 || comparing),
             RotateCw | RotateCcw | FlipH | FlipV | ToggleCrop | Undo | Redo | Save | SaveAs | ToggleAdjust | Resize
             | ToggleSlideshow

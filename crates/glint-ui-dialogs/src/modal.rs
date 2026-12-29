@@ -55,7 +55,18 @@ pub(crate) fn show_modal<R>(
     title: &str,
     content: impl FnOnce(&mut Ui) -> R,
 ) -> ModalResponse<R> {
-    let width = (ctx.screen_rect().width() - 48.0).clamp(120.0, 360.0);
+    show_modal_up_to(ctx, id, title, 360.0, content)
+}
+
+/// [`show_modal`] for contents that need more than the usual width.
+pub(crate) fn show_modal_up_to<R>(
+    ctx: &Context,
+    id: Id,
+    title: &str,
+    max_width: f32,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> ModalResponse<R> {
+    let width = (ctx.screen_rect().width() - 48.0).clamp(120.0, max_width);
     Modal::new(id)
         .backdrop_color(Color32::from_black_alpha(140))
         .frame(Frame::window(&ctx.style()).inner_margin(16))

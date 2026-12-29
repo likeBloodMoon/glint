@@ -1,0 +1,15 @@
+[package]
+name = "glint-batch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-core.workspace = true
+glint-decode = { path = "../glint-decode" }
+glint-edit = { path = "../glint-edit" }
+glint-resize = { path = "../glint-resize" }
+glint-xmp = { path = "../glint-xmp" }
+
+[dev-dependencies]
+image.workspace = true

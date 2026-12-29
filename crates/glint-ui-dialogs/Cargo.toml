@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 glint-core.workspace = true
+glint-batch = { path = "../glint-batch" }
 egui.workspace = true

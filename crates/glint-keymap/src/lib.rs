@@ -104,6 +104,7 @@ fn default_chords(command: &Command) -> &'static [&'static str] {
         Resize => &["Ctrl+R"],
         CopyTo => &["F8"],
         MoveTo => &["F7"],
+        BatchConvert => &["Ctrl+Shift+E"],
         Reject => &["X"],
         ToggleCompare => &["K"],
         SetRating(0) => &["Alt+0"],

@@ -17,7 +17,7 @@ Glint opens the picture you double-clicked and gets out of the way. The next pic
 when you press the arrow key, RAW files browse as fast as JPEGs, and everything a photo folder needs
 (cull, compare, crop, rotate, rate, move) is one key away.
 
-> Working title, version 0.2. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
+> Working title, version 0.3. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
 
 ## Why it is fast
 
@@ -28,9 +28,15 @@ when you press the arrow key, RAW files browse as fast as JPEGs, and everything 
 - **The next pictures are already decoded.** Up to five neighbours in the direction you are browsing (and
   two behind) sit in a cache sized from the PC's memory; files further along are read ahead so they are in
   the system's file cache. Stale work is cancelled the moment you move on.
+- **JPEGs decode on every core.** An ordinary JPEG is one long bit stream with no markers to split it at,
+  which is why most viewers decode it on a single core. Glint first runs a quick pass over the stream, on
+  all cores, that finds where every row of blocks begins, and then decodes the rows in parallel bands. The
+  result is checked to be bit-for-bit the same as the single-core decode; any file the fast path is not
+  sure about (progressive, CMYK, damaged) takes the ordinary path.
 - **Small first upload.** A big picture reaches the GPU as a display-sized copy (made on all cores); the
   full-resolution texture follows when you zoom in, or a quarter of a second later, for one picture at a time.
-- **No copies.** The decoder's buffer is handed to the GPU as it is.
+- **No copies.** The decoder's buffer is handed to the GPU as it is, and when a picture leaves the cache
+  its buffer is reused for the next one instead of being returned to Windows and asked for again.
 - **RAW without the wait.** Camera RAW files are shown through the full-size preview the camera stored
   inside them.
 - **Lossless where possible.** Turning a JPEG and saving rewrites one tag in the file. Nothing is
@@ -60,6 +66,8 @@ powershell -ExecutionPolicy Bypass -File tools\bench.ps1 -Image C:\Photos\IMG_00
 - Zoom lock (<kbd>L</kbd>): keep zoom and position from picture to picture
 - Slideshow with shuffle and crossfade; animated GIF / APNG / WebP with frame stepping
 - Natural sort order, sort by name, date, size or type; the folder is watched for changes
+- Comic and zip archives (`.cbz`, `.zip`) open like a folder: the first page shows at once while the rest
+  unpack in the background. The archive itself is never changed
 
 <p align="center">
   <img src="docs/screenshots/compare.png" alt="Two similar shots side by side at 100 %, zoomed and panned together" width="900">
@@ -75,6 +83,10 @@ powershell -ExecutionPolicy Bypass -File tools\bench.ps1 -Image C:\Photos\IMG_00
 - Reject (<kbd>X</kbd>) moves a picture into a `_Rejected` subfolder; <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings it back
 - Copy to folder (<kbd>F8</kbd>) and move to folder (<kbd>F7</kbd>), remembering the last folder
 - Recycle Bin delete, rename, copy image / path, paste, show in Explorer, open with, set as wallpaper
+- Convert, resize and rename many pictures at once (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>, from the
+  gallery selection or the whole folder): JPEG, PNG, WebP, BMP or TIFF; long-side or percent sizing; name
+  patterns such as `{name}_{n:3}`; into a subfolder, the same folder or one you choose. It runs in the
+  background on all cores and can be stopped
 
 <p align="center">
   <img src="docs/screenshots/crop.png" alt="Cropping a photo with aspect ratio presets" width="900">
@@ -128,6 +140,7 @@ When Windows has no codec for a HEIC or AVIF file, Glint says which free Microso
 | Compare | <kbd>K</kbd> (arrows change the active pane, click a pane to make it active) |
 | Rate / reject | <kbd>Alt</kbd>+<kbd>0</kbd>…<kbd>5</kbd> / <kbd>X</kbd> |
 | Copy / move to folder | <kbd>F8</kbd> / <kbd>F7</kbd> |
+| Convert / resize many | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> |
 | Rotate / flip | <kbd>R</kbd>, <kbd>Shift</kbd>+<kbd>R</kbd> / <kbd>H</kbd>, <kbd>V</kbd> |
 | Crop / resize | <kbd>C</kbd> (Enter applies, Esc cancels) / <kbd>Ctrl</kbd>+<kbd>R</kbd> |
 | Undo / redo | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> |
@@ -159,18 +172,18 @@ settings, command list). Every other crate does one job and depends only on core
 
 | Engine | Windows integration | UI (egui) |
 |---|---|---|
-| decode, dds, raw, extra (JPEG XL, SVG, PSD), wic (Windows codecs), color, anim, meta, xmp, folder, cache, loader, thumbs, resize, edit, adjust | fileops, clipboard, shellreg, cli, settings, keymap, slideshow | ui-theme, ui-toolbar, ui-canvas, ui-compare, ui-crop, ui-gallery, ui-filmstrip, ui-infopanel, ui-adjust, ui-dialogs, ui-palette |
+| decode, pjpeg (row index for multi-core JPEG), dds, raw, extra (JPEG XL, SVG, PSD), wic (Windows codecs), color, anim, meta, xmp, folder, archive, cache, loader, thumbs, resize, edit, adjust, batch | fileops, clipboard, shellreg, cli, settings, keymap, slideshow | ui-theme, ui-toolbar, ui-canvas, ui-compare, ui-crop, ui-gallery, ui-filmstrip, ui-infopanel, ui-adjust, ui-dialogs, ui-palette |
 
 Dependencies: eframe/egui 0.31, image 0.25, zune-jpeg, bcdec_rs, jxl-oxide, resvg, psd, moxcms, kamadak-exif,
-arboard, trash, rfd, winreg, windows, windows-sys, serde; embed-resource at build time for the icon,
+zip, arboard, trash, rfd, winreg, windows, windows-sys, serde; embed-resource at build time for the icon,
 version info and manifest.
 
 ## Roadmap
 
-- Multi-core JPEG decoding (parallel entropy decoding for files without restart markers), the one large
-  speed step left
+- Turn rotated photos during the multi-core decode instead of after it; multi-core decoding for
+  progressive JPEGs
 - HDR display and gain-map JPEGs, monitor colour profiles
-- Archive (zip / cbz) browsing, batch convert and rename, multi-page TIFF, printing
+- Multi-page TIFF, printing, 7z / rar archives
 - Tiled display for pictures larger than the GPU's texture limit
 
 ## What has and hasn't been tested
@@ -178,6 +191,11 @@ version info and manifest.
 Tested: the unit tests of every crate on Linux (the Windows-only crates' tests also run as Windows binaries
 under Wine); a clean compile for `x86_64-pc-windows-gnu`; the app driven by keyboard and mouse on Linux
 under a virtual display; and the real `glint.exe` under Wine.
+
+The multi-core JPEG decoder is compared byte for byte with the single-core one on every test picture, at
+2 to 16 threads, and fed thousands of deliberately damaged files. Its speed, though, has only been measured
+on a 2-core machine, where it gains little (24 MP: about 88 ms instead of 95); the gain on a normal 8-core
+PC is an estimate until someone runs the benchmark there.
 
 Not yet tested on real Windows hardware: launch and browsing times (use the benchmark above), HEIC / AVIF /
 RAW development through Windows codecs, the Recycle Bin, Explorer integration, HiDPI scaling and

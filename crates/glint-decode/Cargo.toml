@@ -9,6 +9,7 @@ glint-core.workspace = true
 glint-color = { path = "../glint-color" }
 glint-dds = { path = "../glint-dds" }
 glint-extra = { path = "../glint-extra" }
+glint-pjpeg = { path = "../glint-pjpeg" }
 glint-raw = { path = "../glint-raw" }
 glint-wic = { path = "../glint-wic" }
 image.workspace = true

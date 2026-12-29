@@ -184,7 +184,7 @@ impl Rows<'_> {
         }
         self.top_level(ui, &[FlipH, FlipV]);
         separator(ui);
-        self.top_level(ui, &[Rename, CopyTo, MoveTo, Reject]);
+        self.top_level(ui, &[Rename, CopyTo, MoveTo, BatchConvert, Reject]);
         self.submenu(ui, Submenu::Rating);
         self.top_level(ui, &[ShowInExplorer, OpenWith, SetWallpaper]);
         separator(ui);

@@ -703,14 +703,14 @@ fn new_menu_rows_report_their_commands() {
         h.size.y = 1400.0;
         for (state, disabled) in [
             (IMAGE, &[][..]),
-            (CROPPING, &[Resize, MoveTo, Reject, ToggleCompare]),
+            (CROPPING, &[Resize, MoveTo, BatchConvert, Reject, ToggleCompare]),
             (COMPARING, &[Resize]),
             (GALLERY, &[Resize, ToggleCompare]),
             (SELECTION, &[Resize, ToggleCompare]),
             (ToolbarState { count: 1, index: 0, ..IMAGE }, &[ToggleCompare]),
-            (EMPTY, &[Resize, CopyTo, MoveTo, ToggleGallery, Reject, ToggleCompare]),
+            (EMPTY, &[Resize, CopyTo, MoveTo, BatchConvert, ToggleGallery, Reject, ToggleCompare]),
         ] {
-            for cmd in [Resize, CopyTo, MoveTo, Reject, ToggleGallery, ToggleCompare, ToggleZoomLock] {
+            for cmd in [Resize, CopyTo, MoveTo, BatchConvert, Reject, ToggleGallery, ToggleCompare, ToggleZoomLock] {
                 h.open_menu(&state);
                 let row = h.text_pos(&state, cmd.label()).unwrap();
                 let expected = if disabled.contains(&cmd) { vec![] } else { vec![cmd.clone()] };
@@ -729,8 +729,8 @@ fn new_menu_rows_sit_in_their_groups_with_ticks() {
     h.open_menu(&locked);
     let shapes = h.frame(&locked, vec![]).1;
     let order = [
-        "Crop", "Resize…", "Rename…", "Copy to folder…", "Move to folder…", "Reject (move to _Rejected)", "Rating",
-        "Show in Explorer", "Gallery", "Compare side by side", "Sort",
+        "Crop", "Resize…", "Rename…", "Copy to folder…", "Move to folder…", "Convert or resize…",
+        "Reject (move to _Rejected)", "Rating", "Show in Explorer", "Gallery", "Compare side by side", "Sort",
         "Pixel grid", "Keep zoom between pictures", "Settings…",
     ];
     let ys = order.map(|t| find_text(&shapes, t).unwrap().y);

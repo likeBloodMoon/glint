@@ -14,7 +14,9 @@ pub fn message(text: &str) {
 
 #[cfg(windows)]
 pub fn pick_image(dir: Option<&Path>) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().add_filter("Images", glint_core::SUPPORTED_EXTENSIONS);
+    let mut dialog = rfd::FileDialog::new()
+        .add_filter("Images", glint_core::SUPPORTED_EXTENSIONS)
+        .add_filter("Comic and zip archives", &["cbz", "zip"]);
     if let Some(dir) = dir {
         dialog = dialog.set_directory(dir);
     }

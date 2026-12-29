@@ -334,7 +334,7 @@ fn field_id(n: usize) -> Id {
     Id::new(("glint_resize_field", n))
 }
 
-fn select_all(ctx: &Context, id: Id, text: &str) {
+pub(crate) fn select_all(ctx: &Context, id: Id, text: &str) {
     let mut state = TextEditState::load(ctx, id).unwrap_or_default();
     let end = CCursor::new(text.chars().count());
     state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), end)));

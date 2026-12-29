@@ -19,6 +19,8 @@ glint-ui-crop = { path = "../crates/glint-ui-crop" }
 glint-ui-gallery = { path = "../crates/glint-ui-gallery" }
 glint-ui-compare = { path = "../crates/glint-ui-compare" }
 glint-xmp = { path = "../crates/glint-xmp" }
+glint-batch = { path = "../crates/glint-batch" }
+glint-archive = { path = "../crates/glint-archive" }
 glint-decode = { path = "../crates/glint-decode" }
 glint-anim = { path = "../crates/glint-anim" }
 glint-meta = { path = "../crates/glint-meta" }

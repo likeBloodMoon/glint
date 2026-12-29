@@ -695,6 +695,8 @@ pub enum Command {
     ToggleZoomLock,
     CopyTo,
     MoveTo,
+    /// Convert, resize or rename the selected pictures in one go.
+    BatchConvert,
     /// Give the picture 0 to 5 stars (kept in an XMP sidecar file next to it).
     SetRating(u8),
     /// Move the picture into a `_Rejected` subfolder.
@@ -762,6 +764,7 @@ impl Command {
             Rename,
             CopyTo,
             MoveTo,
+            BatchConvert,
             Reject,
             SetRating(0),
             SetRating(1),
@@ -835,6 +838,7 @@ impl Command {
             ToggleZoomLock => "zoom_lock",
             CopyTo => "copy_to",
             MoveTo => "move_to",
+            BatchConvert => "batch",
             Reject => "reject",
             ToggleCompare => "compare",
             SetRating(0) => "rate_0",
@@ -915,6 +919,7 @@ impl Command {
             ToggleZoomLock => "Keep zoom between pictures",
             CopyTo => "Copy to folder…",
             MoveTo => "Move to folder…",
+            BatchConvert => "Convert or resize…",
             Reject => "Reject (move to _Rejected)",
             ToggleCompare => "Compare side by side",
             SetRating(0) => "Rating: none",
@@ -953,8 +958,8 @@ impl Command {
     pub fn group(&self) -> &'static str {
         use Command::*;
         match self {
-            OpenFileDialog | OpenPath(_) | Reload | Save | SaveAs | CopyTo | MoveTo | Delete | Rename | ShowInExplorer | OpenWith
-            | SetWallpaper => "File",
+            OpenFileDialog | OpenPath(_) | Reload | Save | SaveAs | CopyTo | MoveTo | BatchConvert | Delete | Rename | ShowInExplorer
+            | OpenWith | SetWallpaper => "File",
             Next | Prev | First | Last | GoTo(_) | ToggleSlideshow | SetSort(_) | ToggleSortOrder | SetRating(_) | Reject => "Browse",
             ZoomIn | ZoomOut | ZoomFit | ZoomFill | ZoomActual | ToggleFullscreen | ToggleFilmstrip | ToggleInfo
             | TogglePixelGrid | ToggleGallery | ToggleZoomLock | ToggleCompare | SetTheme(_) | SetBackground(_) => "View",

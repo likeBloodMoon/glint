@@ -5,6 +5,7 @@ use crate::color::Profile;
 use crate::pixels;
 use crate::{DecodeOptions, Decoded, MAX_PIXELS};
 use glint_core::{ImageData, ImageFormat, Orientation};
+use glint_pjpeg::RowIndex;
 use std::sync::mpsc;
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
@@ -15,6 +16,9 @@ const MIN_PARALLEL_PIXELS: usize = 1 << 20;
 /// More than the tallest stripe the decoder hands out at once.
 const MAX_STRIPE_ROWS: usize = 32;
 const CHUNK_ROWS: usize = 64;
+/// Bands are turned in a second pass over the whole picture, which `decode_piped` does without. With fewer
+/// threads than this it wins, unless restart markers save the bands the search for MCU rows.
+const MIN_TURNED_THREADS: usize = 4;
 
 type Decoder<'a> = JpegDecoder<ZCursor<&'a [u8]>>;
 
@@ -67,7 +71,10 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions, threads: usize) -> Opti
         }
         None => {
             let mut rgba = pixels::zeroed(width * height * 4).ok()?;
-            if decode_bands(bytes, &mut rgba, width * 4, ColorSpace::RGBA, None, threads).is_some() {
+            let banded = applied == Orientation::Normal
+                || threads >= MIN_TURNED_THREADS
+                || Restarts::parse(bytes).is_some();
+            if banded && decode_bands(bytes, &mut rgba, width * 4, ColorSpace::RGBA, None, threads).is_some() {
                 pixels::orient(rgba, w, h, applied).ok()?
             } else if buffered {
                 decoder.decode_into(&mut rgba).ok()?;
@@ -331,6 +338,69 @@ fn split_segments(data: &[u8]) -> Option<Vec<&[u8]>> {
     }
 }
 
+/// A JPEG that can be cut into bands of whole units, each one or more MCU rows.
+enum Sliceable<'a> {
+    Restarts(Restarts<'a>),
+    Rows(RowIndex<'a>),
+}
+
+impl<'a> Sliceable<'a> {
+    fn open(bytes: &'a [u8], threads: usize) -> Option<Self> {
+        match Restarts::parse(bytes) {
+            Some(restarts) => Some(Self::Restarts(restarts)),
+            None => RowIndex::build(bytes, threads).map(Self::Rows),
+        }
+    }
+
+    fn units(&self) -> usize {
+        match self {
+            Self::Restarts(jpeg) => jpeg.units,
+            Self::Rows(jpeg) => jpeg.mcu_rows(),
+        }
+    }
+
+    /// A standalone JPEG of the given units.
+    fn slice(&self, units: std::ops::Range<usize>) -> Option<Vec<u8>> {
+        match self {
+            Self::Restarts(jpeg) => jpeg.slice(units),
+            Self::Rows(jpeg) => jpeg.slice(units),
+        }
+    }
+
+    /// First pixel row of a unit.
+    fn row(&self, unit: usize) -> usize {
+        match self {
+            Self::Restarts(jpeg) => jpeg.row(unit),
+            Self::Rows(jpeg) => (unit * jpeg.mcu_height()).min(jpeg.height()),
+        }
+    }
+
+    /// Splits the units into bands that take about equally long; returns the `bands + 1` boundaries.
+    fn split(&self, bands: usize, width: usize) -> Vec<usize> {
+        let units = self.units();
+        let jpeg = match self {
+            Self::Restarts(_) => return (0..=bands).map(|band| units * band / bands).collect(),
+            Self::Rows(jpeg) => jpeg,
+        };
+        // Four pixels cost about as much as a byte of entropy-coded data.
+        let cost = |unit: usize| jpeg.offset(unit) + self.row(unit) * width / 4;
+        let total = cost(units);
+        let mut bounds = vec![0];
+        let mut unit = 0;
+        for band in 1..bands {
+            // Leaves at least one unit for each band still to come.
+            let last = units - (bands - band);
+            unit += 1;
+            while unit < last && cost(unit) < total / bands * band {
+                unit += 1;
+            }
+            bounds.push(unit);
+        }
+        bounds.push(units);
+        bounds
+    }
+}
+
 /// Decodes horizontal bands on separate threads. Each band also decodes the unit above and below it, because
 /// chroma upsampling reads across the seam.
 fn decode_bands(
@@ -344,18 +414,20 @@ fn decode_bands(
     if threads < 2 {
         return None;
     }
-    let jpeg = Restarts::parse(bytes)?;
-    let bands = threads.min(jpeg.units / 4);
+    let jpeg = Sliceable::open(bytes, threads)?;
+    let units = jpeg.units();
+    let bands = threads.min(units / 4);
     if bands < 2 {
         return None;
     }
+    let bounds = jpeg.split(bands, stride / color.num_components());
     let scaled = |row: usize| scale.map_or(row, |s| (row * s.numerator()).div_ceil(s.denominator()));
     std::thread::scope(|s| {
         let mut rest = dst;
         let mut workers = Vec::with_capacity(bands);
-        for band in 0..bands {
-            let (first, last) = (jpeg.units * band / bands, jpeg.units * (band + 1) / bands);
-            let (from, to) = (first.saturating_sub(1), (last + 1).min(jpeg.units));
+        for band in bounds.windows(2) {
+            let (first, last) = (band[0], band[1]);
+            let (from, to) = (first.saturating_sub(1), (last + 1).min(units));
             let skip = scaled(jpeg.row(first)) - scaled(jpeg.row(from));
             let rows = scaled(jpeg.row(last)) - scaled(jpeg.row(first));
             let (out, tail) = std::mem::take(&mut rest).split_at_mut_checked(rows * stride)?;
@@ -363,7 +435,8 @@ fn decode_bands(
             let jpeg = &jpeg;
             workers.push(s.spawn(move || decode_band(&jpeg.slice(from..to)?, out, stride, skip, color, scale)));
         }
-        workers.into_iter().try_for_each(|w| w.join().ok()?)
+        workers.into_iter().try_for_each(|w| w.join().ok()?)?;
+        rest.is_empty().then_some(())
     })
 }
 
@@ -544,5 +617,129 @@ mod tests {
         let at = lost_marker.windows(2).position(|w| w == [0xff, 0xd3]).unwrap();
         lost_marker.drain(at..at + 2);
         assert!(Restarts::parse(&lost_marker).is_none());
+    }
+
+    /// Hard edges and strong colours, where any seam would show.
+    fn picture(w: usize, h: usize) -> Vec<u8> {
+        let mut noise = 1u32;
+        let mut pixels = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                pixels.extend_from_slice(&match (x / 48 + y / 40) % 4 {
+                    0 => [(x * 2) as u8, (y * 3) as u8, (x + y) as u8],
+                    1 => noise.to_le_bytes()[1..].try_into().unwrap(),
+                    2 => [255, (y % 2 * 255) as u8, 0],
+                    _ => [(x / 3 % 2 * 255) as u8, 0, 255],
+                });
+            }
+        }
+        pixels
+    }
+
+    /// Encodes with ImageMagick. `None` where it is not installed.
+    fn magick(w: usize, h: usize, args: &str) -> Option<Vec<u8>> {
+        if cfg!(windows) {
+            return None;
+        }
+        let name = format!("glint-jpeg-{}-{:?}", std::process::id(), std::thread::current().id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, output) = (dir.join("in.ppm"), dir.join("out.jpg"));
+        std::fs::write(&input, [format!("P6 {w} {h} 255\n").as_bytes(), &picture(w, h)].concat()).unwrap();
+        let done = std::process::Command::new("convert")
+            .arg(&input)
+            .args(args.split_whitespace())
+            .arg(&output)
+            .status()
+            .is_ok_and(|s| s.success());
+        let jpeg = done.then(|| std::fs::read(output).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        jpeg
+    }
+
+    /// Compares every way of decoding in bands with a sequential decode, to the bit.
+    fn assert_bands_exact(name: &str, bytes: &[u8]) {
+        let mut decoder = open(bytes, ColorSpace::RGBA, false).unwrap();
+        let (w, h) = decoder.dimensions().unwrap();
+        let mut want = vec![0; w * h * 4];
+        decode_rows(&mut decoder, &mut want, w * 4, 0).unwrap();
+        let units = RowIndex::build(bytes, 1).unwrap_or_else(|| panic!("{name} refused")).mcu_rows();
+        for threads in [2, 3, 4, 8, 16] {
+            let mut out = vec![0; want.len()];
+            let done = decode_bands(bytes, &mut out, w * 4, ColorSpace::RGBA, None, threads);
+            assert_eq!(done.is_some(), units >= 8, "{name} x{threads}");
+            assert!(done.is_none() || out == want, "{name} x{threads}");
+        }
+        for scale in [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half] {
+            let mut decoder = open(bytes, ColorSpace::RGB, false).unwrap();
+            let (w, h) = decoder.scaled_dimensions(scale).unwrap();
+            let (mut want, mut out) = (vec![0; w * h * 3], vec![0; w * h * 3]);
+            decoder.decode_scaled_into(scale, &mut want).unwrap();
+            let done = decode_bands(bytes, &mut out, w * 3, ColorSpace::RGB, Some(scale), 5);
+            assert!(done.is_none() || out == want, "{name} {scale:?}");
+        }
+    }
+
+    #[test]
+    fn bands_of_files_without_restarts_are_exact() {
+        assert_bands_exact("plain_420", FILES[4].1);
+        for (w, h) in [(1, 1), (7, 5), (1, 300), (203, 307), (333, 129), (640, 512)] {
+            for quality in [30, 90, 100] {
+                let mut jpeg = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+                    .encode(&picture(w, h), w as u32, h as u32, image::ExtendedColorType::Rgb8)
+                    .unwrap();
+                assert_bands_exact(&format!("{w}x{h} q{quality}"), &jpeg);
+            }
+            for sampling in ["1x1", "2x1", "2x2", "1x2", "4x1"] {
+                for rest in ["-quality 90", "-quality 60 -define jpeg:optimize-coding=true", "-colorspace Gray"] {
+                    let args = format!("-interlace none -sampling-factor {sampling} {rest}");
+                    if let Some(jpeg) = magick(w, h, &args) {
+                        assert_bands_exact(&format!("{w}x{h} {args}"), &jpeg);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_files_decode_the_same_on_any_number_of_threads() {
+        let Some(plain) = magick(1307, 1003, "-sampling-factor 2x2 -quality 88") else { return };
+        let exif = b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let turned = [&plain[..2], &exif[..], &plain[2..]].concat();
+        let sizes = [None, Some(700), Some(150)];
+        for (jpeg, max_dimension) in [&plain, &turned].into_iter().flat_map(|j| sizes.map(|s| (j, s))) {
+            let opts = DecodeOptions { max_dimension, ..Default::default() };
+            let want = decode(jpeg, &opts, 1).unwrap();
+            assert_eq!(want.orientation == Orientation::Normal, jpeg.len() == plain.len());
+            for threads in [2, 3, 8] {
+                assert!(decode(jpeg, &opts, threads).unwrap().image == want.image, "{max_dimension:?} x{threads}");
+            }
+            let cut = &jpeg[..jpeg.len() / 2];
+            let (one, four) = (decode(cut, &opts, 1), decode(cut, &opts, 4));
+            assert!(one.map(|d| d.image) == four.map(|d| d.image));
+        }
+    }
+
+    /// `GLINT_PHOTOS=<dir> cargo test --release -p glint-decode -- --ignored photos`.
+    #[test]
+    #[ignore]
+    fn photos_from_a_directory_are_exact() {
+        for (w, h) in [(4000, 3000), (6000, 4000)] {
+            for args in ["-sampling-factor 2x2 -quality 92", "-sampling-factor 1x1 -quality 75"] {
+                if let Some(jpeg) = magick(w, h, args) {
+                    assert_bands_exact(args, &jpeg);
+                }
+            }
+        }
+        let Ok(dir) = std::env::var("GLINT_PHOTOS") else { return };
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            if bytes.starts_with(&[0xff, 0xd8]) && RowIndex::build(&bytes, 1).is_some() {
+                assert_bands_exact(&path.display().to_string(), &bytes);
+            }
+        }
     }
 }

@@ -1,11 +1,13 @@
-//! Glint's dialogs: toasts, shortcuts, about, settings, confirmations, rename and resize.
+//! Glint's dialogs: toasts, shortcuts, about, settings, confirmations, rename, resize and batch conversion.
 
+mod batch;
 mod modal;
 mod resize;
 mod settings;
 mod toasts;
 mod windows;
 
+pub use batch::{BatchDialog, BatchResult};
 pub use modal::{confirm, confirm_delete, Choice, Confirm, ConfirmSpec, RenameDialog, RenameResult};
 pub use resize::{ResizeDialog, ResizeResult, MAX_RESIZE_SIDE};
 pub use settings::{settings_window, SettingsResponse};

@@ -1,0 +1,10 @@
+[package]
+name = "glint-pjpeg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+zune-core = "0.5"
+zune-jpeg = "0.5"

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -26,7 +26,10 @@ use glint_thumbs::ThumbCache;
 use glint_ui_canvas::{Canvas, CanvasImage, CanvasParams};
 use glint_ui_compare::{Compare, CompareParams, Pane};
 use glint_ui_crop::CropState;
-use glint_ui_dialogs::{Choice, Confirm, ConfirmSpec, RenameDialog, RenameResult, ResizeDialog, ResizeResult, ToastKind, Toasts};
+use glint_ui_dialogs::{
+    BatchDialog, BatchResult, Choice, Confirm, ConfirmSpec, RenameDialog, RenameResult, ResizeDialog, ResizeResult, ToastKind,
+    Toasts,
+};
 use glint_ui_filmstrip::Filmstrip;
 use glint_ui_gallery::Gallery;
 use glint_ui_palette::{Palette, PaletteItem};
@@ -86,6 +89,9 @@ pub struct Early {
 impl Early {
     pub fn start(args: &glint_cli::Args) -> Option<Self> {
         let glint_cli::Start::File(path) = glint_cli::start_target(&args.paths) else { return None };
+        if glint_archive::is_archive(&path) {
+            return None;
+        }
         let (tx, rx) = mpsc::channel();
         let file = path.clone();
         std::thread::spawn(move || {
@@ -134,6 +140,12 @@ enum Done {
     Moved { paths: Vec<PathBuf>, moved: usize, failed: Option<String>, dir: PathBuf, rejected: bool },
     /// Rejected files were put back where they came from.
     Restored { count: usize, failed: Option<String> },
+    /// A batch conversion ended (finished or stopped).
+    Batch { report: glint_batch::Report, total: usize },
+    /// The first page of an archive is on disk.
+    ArchivePage(PathBuf),
+    /// An archive is fully unpacked, or could not be.
+    Archive { name: String, result: Result<glint_archive::Unpacked, String> },
     Anim { path: PathBuf, anim: Option<Animation> },
     Edit { generation: u64, path: Option<PathBuf>, image: ImageData, color: egui::ColorImage },
 }
@@ -391,6 +403,21 @@ struct Pixels {
     color: RefCell<Option<Arc<egui::ColorImage>>>,
     image: OnceCell<Arc<ImageData>>,
     size: (u32, u32),
+}
+
+impl Drop for Pixels {
+    /// The buffers go back to the decoder for the next picture: a fresh one of this size costs tens of
+    /// milliseconds in page faults.
+    fn drop(&mut self) {
+        if let Some(Ok(color)) = self.color.get_mut().take().map(Arc::try_unwrap) {
+            if let Ok(bytes) = bytemuck::allocation::try_cast_vec::<egui::Color32, u8>(color.pixels) {
+                glint_decode::recycle(bytes);
+            }
+        }
+        if let Some(Ok(image)) = self.image.take().map(Arc::try_unwrap) {
+            glint_decode::recycle(image.pixels);
+        }
+    }
 }
 
 impl Pixels {
@@ -897,11 +924,20 @@ pub struct App {
     marks: RefCell<HashMap<PathBuf, glint_xmp::Mark>>,
     /// The last files sent to `_Rejected`, as (where they were, where they are), so Undo can bring them back.
     last_reject: Vec<(PathBuf, PathBuf)>,
+    /// Folders that hold the unpacked pages of an archive, with the archive each came from.
+    archives: HashMap<PathBuf, PathBuf>,
     /// Milliseconds after launch at which the window, a first preview and the full picture were on screen.
     launch: [Option<f32>; 3],
     launch_pending: [bool; 2],
     /// `GLINT_BENCH=<file>`: append the launch times to that file and quit.
     bench: Option<PathBuf>,
+    /// The convert dialog with the files it is about.
+    batch: Option<(Vec<PathBuf>, BatchDialog)>,
+    batch_last: Option<glint_batch::Job>,
+    /// A conversion running in the background: files done, files in all, and the switch that stops it.
+    batch_run: Option<(Arc<AtomicUsize>, usize, Arc<AtomicBool>)>,
+    /// Name of the archive that is being unpacked.
+    unpacking: Option<String>,
     /// Files a little beyond the decoded neighbours are only read ahead of time, so that they are in the
     /// system's file cache when their turn to decode comes (it matters on hard disks and network folders).
     warm_tx: mpsc::Sender<PathBuf>,
@@ -962,6 +998,11 @@ impl App {
             })
             .collect();
         let (done_tx, done_rx) = mpsc::channel();
+        // Pages of archives opened long ago are only taking up disk space.
+        std::thread::spawn(|| {
+            let root = glint_settings::data_dir().join("archives");
+            glint_archive::prune(&root, Duration::from_secs(14 * 24 * 3600), 4 << 30);
+        });
         let (warm_tx, warm_rx) = mpsc::channel::<PathBuf>();
         std::thread::spawn(move || {
             use std::io::Read;
@@ -1047,9 +1088,14 @@ impl App {
             closing: false,
             marks: RefCell::new(HashMap::new()),
             last_reject: Vec::new(),
+            archives: HashMap::new(),
             launch: [None; 3],
             launch_pending: [false; 2],
             bench: std::env::var_os("GLINT_BENCH").map(PathBuf::from),
+            batch: None,
+            batch_last: None,
+            batch_run: None,
+            unpacking: None,
             warm_tx,
             warmed: HashSet::new(),
             saving: HashSet::new(),
@@ -1076,17 +1122,83 @@ impl App {
     // ------------------------------------------------------------ navigation
 
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
+        if path.is_file() && glint_archive::is_archive(path) {
+            return self.open_archive(ctx, path);
+        }
+        self.open_plain(ctx, path, true);
+    }
+
+    /// Open a picture or folder; `remember` puts a picture on the recent list.
+    fn open_plain(&mut self, ctx: &egui::Context, path: &Path, remember: bool) {
         match Listing::open_for_file(path, self.settings.sort, self.settings.sort_ascending) {
             Ok((listing, index)) => {
                 if path.is_file() {
                     self.gallery_open = false;
-                    self.settings.push_recent(path);
-                    self.mark_dirty(ctx);
+                    if remember {
+                        self.settings.push_recent(path);
+                        self.mark_dirty(ctx);
+                    }
                 }
                 self.set_listing(ctx, listing, index, false);
             }
             Err(e) => self.toasts.push(ToastKind::Error, format!("Could not open {}: {e}", path.display())),
         }
+    }
+
+    /// A zip or comic archive: its pictures are unpacked to a private folder in the background and browsed
+    /// there. Page one shows as soon as it is on disk.
+    fn open_archive(&mut self, ctx: &egui::Context, path: &Path) {
+        if self.unpacking.is_some() {
+            return self.toasts.push(ToastKind::Info, "Still opening another archive");
+        }
+        let name = file_name(path);
+        self.unpacking = Some(name.clone());
+        self.settings.push_recent(path);
+        self.mark_dirty(ctx);
+        let root = glint_settings::data_dir().join("archives");
+        self.archives.insert(glint_archive::unpack_dir(path, &root), path.to_path_buf());
+        let (tx, ctx, archive) = (self.done_tx.clone(), ctx.clone(), path.to_path_buf());
+        std::thread::spawn(move || {
+            let (page_tx, page_ctx) = (tx.clone(), ctx.clone());
+            let mut first = |page: &Path| {
+                let _ = page_tx.send(Done::ArchivePage(page.to_path_buf()));
+                page_ctx.request_repaint();
+            };
+            let unpacked = catch_unwind(AssertUnwindSafe(|| glint_archive::unpack(&archive, &root, &mut first, &mut |_, _| true)));
+            let result = match unpacked {
+                Ok(Ok(unpacked)) => Ok(unpacked),
+                Ok(Err(e)) => Err(match e {
+                    glint_core::GlintError::Io(e) => e.to_string(),
+                    glint_core::GlintError::Decode(m)
+                    | glint_core::GlintError::Unsupported(m)
+                    | glint_core::GlintError::Invalid(m)
+                    | glint_core::GlintError::Other(m) => m,
+                }),
+                Err(_) => Err("Something went wrong while opening this archive".to_owned()),
+            };
+            let _ = tx.send(Done::Archive { name, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Convert, resize or rename `sources` as `job` says, in the background.
+    fn batch_start(&mut self, ctx: &egui::Context, sources: Vec<PathBuf>, job: glint_batch::Job) {
+        let total = sources.len();
+        let (done, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        self.batch_run = Some((done.clone(), total, stop.clone()));
+        let (tx, ctx) = (self.done_tx.clone(), ctx.clone());
+        // Every worker holds a full-size decoded picture, and resizing uses all cores by itself.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
+        std::thread::spawn(move || {
+            let progress = |count: usize, _total: usize| {
+                done.store(count, Ordering::Relaxed);
+                ctx.request_repaint();
+                !stop.load(Ordering::Relaxed)
+            };
+            let report = catch_unwind(AssertUnwindSafe(|| glint_batch::run(&sources, &job, threads, &progress))).unwrap_or_default();
+            let _ = tx.send(Done::Batch { report, total });
+            ctx.request_repaint();
+        });
     }
 
     fn open_files(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
@@ -1776,6 +1888,55 @@ impl App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
+                Done::Batch { report, total } => {
+                    self.batch_run = None;
+                    for path in &report.written {
+                        self.cache.remove(path);
+                        self.thumbs.remove(path);
+                        self.thumb_failed.remove(path);
+                        self.failed.remove(path);
+                        self.marks.borrow_mut().remove(path);
+                        if self.listing.index_of(path).is_some() {
+                            self.refresh(path); // replaced in place
+                        }
+                    }
+                    let (written, failed) = (report.written.len(), report.failed.len());
+                    let stopped = written + report.skipped + failed < total;
+                    let skipped = if report.skipped > 0 { format!(", {} skipped", report.skipped) } else { String::new() };
+                    match report.failed.first() {
+                        Some((path, reason)) => self.toasts.push(
+                            ToastKind::Error,
+                            format!("{written} converted, {failed} failed{skipped}. {}: {reason}", file_name(path)),
+                        ),
+                        None if stopped => self.toasts.push(ToastKind::Info, format!("Stopped after {written} of {total} pictures")),
+                        None if written == 1 => self.toasts.push(ToastKind::Success, format!("1 picture converted{skipped}")),
+                        None => self.toasts.push(ToastKind::Success, format!("{written} pictures converted{skipped}")),
+                    }
+                }
+                Done::ArchivePage(page) => self.open_plain(ctx, &page, false),
+                Done::Archive { name, result } => {
+                    self.unpacking = None;
+                    match result {
+                        Ok(unpacked) => {
+                            // Show the pages that arrived after the first one, staying on the picture in view.
+                            if self.listing.dir == unpacked.dir && self.listing.len() != unpacked.files.len() {
+                                if let Some(at) = self.target().or_else(|| unpacked.files.first().cloned()) {
+                                    self.open_plain(ctx, &at, false);
+                                }
+                            }
+                            let pages = unpacked.files.len();
+                            let lost = match unpacked.skipped {
+                                0 => String::new(),
+                                n => format!(" {n} could not be read."),
+                            };
+                            self.toasts.push(
+                                ToastKind::Info,
+                                format!("{name}: {pages} pages.{lost} These are copies; changes are not written back into the archive."),
+                            );
+                        }
+                        Err(reason) => self.toasts.push(ToastKind::Error, format!("Could not open {name}: {reason}")),
+                    }
+                }
                 Done::Restored { count, failed } => {
                     // The folder watcher lists them again within a couple of seconds.
                     match failed {
@@ -2256,6 +2417,7 @@ impl App {
                 self.move_files(ctx, paths, dir, true);
             }
             ToggleCompare => self.toggle_compare(ctx),
+            BatchConvert => self.batch_open(),
             Undo | Redo => {
                 let Some(cur) = self.editable() else { return };
                 let (from, to) = if cmd == Undo { (&mut cur.undo, &mut cur.redo) } else { (&mut cur.redo, &mut cur.undo) };
@@ -2510,6 +2672,26 @@ impl App {
             let _ = tx.send(Done::Task { result, ok, written, saved });
             ctx.request_repaint();
         });
+    }
+
+    /// Convert, resize or rename the selected pictures: opens the dialog that asks how.
+    fn batch_open(&mut self) {
+        if self.batch_run.is_some() {
+            return self.toasts.push(ToastKind::Info, "A conversion is still running");
+        }
+        let paths = self.targets();
+        if paths.is_empty() {
+            return;
+        }
+        self.slideshow.stop();
+        let mut dialog = BatchDialog::new(paths.clone(), self.batch_last.clone());
+        // Pages of an archive live in a cache that is cleaned up later: offer a folder beside the archive instead.
+        if let Some(archive) = paths[0].parent().and_then(|dir| self.archives.get(dir)) {
+            if let (Some(home), Some(stem)) = (archive.parent(), archive.file_stem()) {
+                dialog.set_folder(home.join(stem));
+            }
+        }
+        self.batch = Some((paths, dialog));
     }
 
     /// Copy or move the selected files into a folder the user picks (the last one used is offered first).
@@ -3194,10 +3376,45 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+    /// A small note in the corner while a conversion or an archive is being worked on in the background.
+    fn background_badge(&mut self, ctx: &egui::Context) {
+        let converting = self.batch_run.as_ref().map(|(done, total, _)| (done.load(Ordering::Relaxed), *total));
+        if converting.is_none() && self.unpacking.is_none() {
+            return;
+        }
+        let mut stop = false;
+        egui::Area::new(egui::Id::new("background-work"))
+            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 52.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    if let Some(name) = &self.unpacking {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Opening {name}"));
+                        });
+                    }
+                    if let Some((done, total)) = converting {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Converting {done} / {total}"));
+                            stop = ui.button("Stop").clicked();
+                        });
+                    }
+                });
+            });
+        if stop {
+            if let Some((_, _, switch)) = &self.batch_run {
+                switch.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn modal_open(&self) -> bool {
         self.palette.is_open()
             || self.rename.is_some()
             || self.resize.is_some()
+            || self.batch.is_some()
             || !self.pending_delete.is_empty()
             || self.confirm_save.is_some()
             || self.confirm_close
@@ -3322,6 +3539,24 @@ impl App {
                         self.mark_dirty(ctx);
                     }
                     self.delete(ctx, &paths);
+                }
+            }
+        }
+        match self.batch.as_mut().map(|(_, dialog)| dialog.show(ctx)) {
+            None | Some(BatchResult::Pending) => {}
+            Some(BatchResult::Cancelled) => self.batch = None,
+            Some(BatchResult::PickFolder) => {
+                let start = self.batch.as_ref().and_then(|(sources, _)| sources.first()).and_then(|p| p.parent().map(Path::to_path_buf));
+                if let Some(folder) = crate::native::pick_folder(start.as_deref(), "Folder for the converted pictures") {
+                    if let Some((_, dialog)) = &mut self.batch {
+                        dialog.set_folder(folder);
+                    }
+                }
+            }
+            Some(BatchResult::Start(job)) => {
+                if let Some((sources, _)) = self.batch.take() {
+                    self.batch_last = Some(job.clone());
+                    self.batch_start(ctx, sources, job);
                 }
             }
         }
@@ -3478,6 +3713,7 @@ impl eframe::App for App {
         }
 
         self.toasts.show(ctx);
+        self.background_badge(ctx);
         if !cmds.is_empty() {
             ctx.request_repaint();
         }
@@ -3586,6 +3822,28 @@ mod tests {
         }
         let grey = fit_image(&checks, 2).expect("halves once");
         assert!(grey.pixels.iter().all(|p| *p == egui::Color32::from_rgb(128, 128, 128)));
+    }
+
+    #[test]
+    #[ignore = "timing, run by hand: cargo test --release -p glint -- --ignored decode_buffer_reuse_timing --nocapture"]
+    fn decode_buffer_reuse_timing() {
+        let Some(path) = std::env::var_os("GLINT_BENCH_IMAGE").map(PathBuf::from) else { return };
+        let opts = glint_decode::DecodeOptions::default();
+        let time = |reuse: bool| {
+            let mut best = f64::MAX;
+            for _ in 0..8 {
+                let start = std::time::Instant::now();
+                let decoded = glint_decode::decode_file(&path, &opts).unwrap();
+                best = best.min(start.elapsed().as_secs_f64() * 1e3);
+                if reuse {
+                    glint_decode::recycle(decoded.image.pixels);
+                }
+            }
+            best
+        };
+        let fresh = time(false);
+        let reused = time(true);
+        eprintln!("decode with a fresh buffer each time: {fresh:.1} ms, with the buffer recycled: {reused:.1} ms");
     }
 
     #[test]

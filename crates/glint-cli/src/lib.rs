@@ -166,7 +166,7 @@ Shortcuts:
     )
 }
 
-/// Name and version, e.g. "Glint 0.2.0".
+/// Name and version, e.g. "Glint 0.3.0".
 pub fn version_text() -> String {
     format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))
 }

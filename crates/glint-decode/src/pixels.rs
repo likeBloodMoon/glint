@@ -6,6 +6,9 @@ const TILE: usize = 32;
 
 /// Zeroed buffer that reports exhaustion as an error instead of aborting.
 pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>> {
+    if let Some(buffer) = crate::pool::take_zeroed(len) {
+        return Ok(buffer);
+    }
     // Reserve-and-drop probes for memory; `vec![0; n]` then gets lazily zeroed pages from the OS.
     let mut probe: Vec<u8> = Vec::new();
     probe.try_reserve_exact(len).map_err(|_| GlintError::unsupported("image does not fit in memory"))?;
