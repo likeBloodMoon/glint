@@ -1,0 +1,9 @@
+[package]
+name = "glint-anim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-core.workspace = true
+image.workspace = true

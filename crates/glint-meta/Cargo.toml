@@ -1,0 +1,9 @@
+[package]
+name = "glint-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-core.workspace = true
+kamadak-exif.workspace = true

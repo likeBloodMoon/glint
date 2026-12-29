@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Glint</title>
+  <defs>
+    <linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="70" y1="8" x2="130" y2="200">
+      <stop offset="0" stop-color="#FFCB4D"/>
+      <stop offset="1" stop-color="#F7941D"/>
+    </linearGradient>
+    <linearGradient id="hill" gradientUnits="userSpaceOnUse" x1="180" y1="60" x2="140" y2="248">
+      <stop offset="0" stop-color="#A54A14"/>
+      <stop offset="1" stop-color="#6B290D"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <!-- sky; its lower edge runs hidden under the light and the hill -->
+    <path d="M0 0H256V172L174 98C148 156 84 208 0 220Z" fill="url(#sky)"/>
+    <!-- hill in shadow -->
+    <path d="M0 220C96 212 158 160 176 64C196 98 222 124 256 146V256H0Z" fill="url(#hill)"/>
+    <!-- the glint: light running up the ridge -->
+    <path d="M0 220C72 192 130 138 176 64C170 172 100 224 0 220Z" fill="#FFF9E8"/>
+  </g>
+</svg>

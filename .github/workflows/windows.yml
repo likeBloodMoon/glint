@@ -1,0 +1,22 @@
+# Builds and tests Glint on a real Windows machine. Started by hand (Actions tab > Windows build > Run workflow),
+# so it uses no build minutes unless asked to.
+name: Windows build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace
+      - name: Build
+        run: cargo build --release -p glint
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glint-windows
+          path: target/release/glint.exe

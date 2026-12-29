@@ -1,0 +1,548 @@
+//! Fast path for JPEG. Every function returns `None` when it cannot handle the file, and the caller falls
+//! back to the generic decoder, which alone decides how damaged or exotic files behave.
+
+use crate::color::Profile;
+use crate::pixels;
+use crate::{DecodeOptions, Decoded, MAX_PIXELS};
+use glint_core::{ImageData, ImageFormat, Orientation};
+use std::sync::mpsc;
+use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace;
+use zune_core::options::{DecoderOptions, JpegScale};
+use zune_jpeg::{JpegDecoder, ScanlineDecodeSession, ScanlineReadStatus, ScanlineStatus};
+
+const MIN_PARALLEL_PIXELS: usize = 1 << 20;
+/// More than the tallest stripe the decoder hands out at once.
+const MAX_STRIPE_ROWS: usize = 32;
+const CHUNK_ROWS: usize = 64;
+
+type Decoder<'a> = JpegDecoder<ZCursor<&'a [u8]>>;
+
+fn open(bytes: &[u8], out: ColorSpace, strict: bool) -> Option<Decoder<'_>> {
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(out)
+        .set_strict_mode(strict)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    Some(decoder)
+}
+
+pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions, threads: usize) -> Option<Decoded> {
+    let mut decoder = open(bytes, ColorSpace::RGBA, false)?;
+    // The decoder has no RGB to RGBA conversion, and anything rarer is left to the generic path.
+    if !matches!(
+        decoder.input_colorspace()?,
+        ColorSpace::YCbCr | ColorSpace::Luma | ColorSpace::CMYK | ColorSpace::YCCK
+    ) {
+        return None;
+    }
+    let (width, height) = decoder.dimensions()?;
+    let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return None;
+    }
+    let orientation = decoder
+        .exif()
+        .and_then(|exif| image::metadata::Orientation::from_exif_chunk(exif))
+        .map_or(Orientation::Normal, |o| Orientation::from_exif(u32::from(o.to_exif())));
+    let applied = if opts.apply_orientation { orientation } else { Orientation::Normal };
+    let profile = match decoder.icc_profile() {
+        Some(icc) => Profile::embedded(icc),
+        None => decoder.exif().and_then(|exif| Profile::from_exif(exif)),
+    };
+    // Progressive files are rendered in one go at the end, so streaming their rows only adds copies.
+    let buffered = decoder.buffers_all_coefficients()?;
+    let threads = if width * height < MIN_PARALLEL_PIXELS { 1 } else { threads };
+
+    let (out_w, out_h, mut rgba) = match opts.max_dimension.and_then(|max| pixels::fit_within(w, h, max)) {
+        Some((tw, th)) => {
+            drop(decoder);
+            let target = (tw as usize, th as usize);
+            let (rgb, size, scale) = decode_reduced(bytes, (width, height), target, threads)?;
+            let extent = (width as f64 * scale, height as f64 * scale);
+            let small = pixels::downscale_extent::<3>(&rgb, size, extent, target).ok()?;
+            pixels::orient(small, tw, th, applied).ok()?
+        }
+        None => {
+            let mut rgba = pixels::zeroed(width * height * 4).ok()?;
+            if decode_bands(bytes, &mut rgba, width * 4, ColorSpace::RGBA, None, threads).is_some() {
+                pixels::orient(rgba, w, h, applied).ok()?
+            } else if buffered {
+                decoder.decode_into(&mut rgba).ok()?;
+                pixels::orient(rgba, w, h, applied).ok()?
+            } else if threads > 1 {
+                decode_piped(&mut decoder, &mut rgba, (width, height), applied)?;
+                if applied.swaps_axes() { (h, w, rgba) } else { (w, h, rgba) }
+            } else {
+                decode_rows(&mut decoder, &mut rgba, width * 4, 0)?;
+                pixels::orient(rgba, w, h, applied).ok()?
+            }
+        }
+    };
+    let (profile, converted) = Profile::apply(profile, &mut rgba, opts);
+    Some(Decoded {
+        image: ImageData::from_rgba(out_w, out_h, rgba).ok()?,
+        format: ImageFormat::Jpeg,
+        original_size: if applied.swaps_axes() { (h, w) } else { (w, h) },
+        orientation,
+        profile,
+        converted,
+    })
+}
+
+/// RGB8 pixels at the smallest DCT scale that still covers `target`, their size and the scale.
+fn decode_reduced(
+    bytes: &[u8],
+    size: (usize, usize),
+    target: (usize, usize),
+    threads: usize,
+) -> Option<(Vec<u8>, (usize, usize), f64)> {
+    let mut decoder = open(bytes, ColorSpace::RGB, false)?;
+    let reduced = [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half].into_iter().find_map(|scale| {
+        let covers = |full: usize, target: usize| full * scale.numerator() >= target * scale.denominator();
+        let reduced = decoder.scaled_dimensions(scale)?;
+        (covers(size.0, target.0) && covers(size.1, target.1)).then_some((scale, reduced))
+    });
+    let (scale, (w, h)) = reduced.map_or((None, size), |(scale, size)| (Some(scale), size));
+    let buffered = decoder.buffers_all_coefficients()?;
+    // Reports a truncated file instead of padding it.
+    decoder.set_incremental_mode(!buffered);
+    let mut rgb = pixels::zeroed(w * h * 3).ok()?;
+    if decode_bands(bytes, &mut rgb, w * 3, ColorSpace::RGB, scale, threads).is_none() {
+        match scale {
+            Some(scale) => decoder.decode_scaled_into(scale, &mut rgb).ok()?,
+            None if buffered => decoder.decode_into(&mut rgb).ok()?,
+            None => decode_rows(&mut decoder, &mut rgb, w * 3, 0)?,
+        }
+    }
+    let factor = scale.map_or(1.0, |s| s.numerator() as f64 / s.denominator() as f64);
+    Some((rgb, (w, h), factor))
+}
+
+/// Reads scanlines until `out` cannot take another whole stripe or the image ends; returns the rows read.
+fn read_rows(
+    session: &mut ScanlineDecodeSession<'_, ZCursor<&[u8]>>,
+    out: &mut [u8],
+    stride: usize,
+) -> Option<usize> {
+    let capacity = out.len() / stride;
+    let mut rows = 0;
+    while rows == 0 || rows + MAX_STRIPE_ROWS <= capacity {
+        match session.read_scanlines(&mut out[rows * stride..], stride).ok()? {
+            ScanlineReadStatus::RowsProcessed { rows: n } if n > 0 => rows += n,
+            ScanlineReadStatus::Complete => break,
+            _ => return None,
+        }
+    }
+    Some(rows)
+}
+
+/// Decodes on this thread while another one writes the oriented result, which keeps the decoder in cache and
+/// moves the page faults of the big output buffer off the critical path.
+fn decode_piped(
+    decoder: &mut Decoder<'_>,
+    dst: &mut [u8],
+    (w, h): (usize, usize),
+    orientation: Orientation,
+) -> Option<()> {
+    let stride = w * 4;
+    let mut session = decoder.scanline_output();
+    if session.start().ok()? != ScanlineStatus::Ready {
+        return None;
+    }
+    std::thread::scope(|s| {
+        let (full, chunks) = mpsc::channel::<(usize, usize, Vec<u8>)>();
+        let (recycle, empty) = mpsc::channel::<Vec<u8>>();
+        for _ in 0..3 {
+            recycle.send(pixels::zeroed(stride * CHUNK_ROWS).ok()?).ok()?;
+        }
+        s.spawn(move || {
+            for (y, rows, chunk) in chunks {
+                pixels::orient_rows(&chunk[..rows * stride], y, (w, h), orientation, dst);
+                // Fails once the decoder is done, while the last chunks are still being written.
+                let _ = recycle.send(chunk);
+            }
+        });
+        let mut y = 0;
+        while y < h {
+            let mut chunk = empty.recv().ok()?;
+            let rows = read_rows(&mut session, &mut chunk, stride)?;
+            if rows == 0 {
+                return None;
+            }
+            full.send((y, rows, chunk)).ok()?;
+            y += rows;
+        }
+        Some(())
+    })
+}
+
+/// A baseline JPEG whose restart markers allow decoding from the middle.
+struct Restarts<'a> {
+    /// Everything up to the entropy-coded data, without metadata.
+    header: Vec<u8>,
+    /// Where `header` stores the image height.
+    height_at: usize,
+    height: usize,
+    mcu_height: usize,
+    /// MCU rows between two points where a restart falls on the start of a row.
+    unit_rows: usize,
+    unit_segments: usize,
+    units: usize,
+    segments: Vec<&'a [u8]>,
+}
+
+impl<'a> Restarts<'a> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let be16 = |b: &[u8], at: usize| Some(usize::from(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?])));
+        let mut header = bytes.get(..2)?.to_vec();
+        let mut frame = None;
+        let mut interval = 0;
+        let mut at = 2;
+        let data = loop {
+            if *bytes.get(at)? != 0xff {
+                return None;
+            }
+            let marker = *bytes.get(at + 1)?;
+            if marker == 0xff {
+                at += 1;
+                continue;
+            }
+            let end = at + 2 + be16(bytes, at + 2)?;
+            let body = bytes.get(at + 4..end)?;
+            match marker {
+                0xc0 | 0xc1 if frame.is_none() => {
+                    let count = usize::from(*body.get(5)?);
+                    let sampling = body.get(6..6 + count * 3)?.chunks_exact(3).map(|c| (c[1] >> 4, c[1] & 15));
+                    let (sh, sv) = sampling.fold((0, 0), |m, s| (m.0.max(s.0), m.1.max(s.1)));
+                    let grey_ok = count > 1 || (sh, sv) == (1, 1);
+                    if body[0] != 8 || sh == 0 || sv == 0 || !grey_ok {
+                        return None;
+                    }
+                    frame = Some((be16(body, 3)?, be16(body, 1)?, count, usize::from(sh) * 8, usize::from(sv) * 8));
+                    header.extend_from_slice(&bytes[at..end]);
+                }
+                0xc4 | 0xdb | 0xe0 | 0xee => header.extend_from_slice(&bytes[at..end]),
+                0xdd => {
+                    interval = be16(body, 0)?;
+                    header.extend_from_slice(&bytes[at..end]);
+                }
+                0xda => {
+                    if usize::from(*body.first()?) != frame?.2 {
+                        return None;
+                    }
+                    header.extend_from_slice(&bytes[at..end]);
+                    break bytes.get(end..)?;
+                }
+                0xe1..=0xef | 0xfe => {}
+                _ => return None,
+            }
+            at = end;
+        };
+        let (width, height, _, mcu_width, mcu_height) = frame?;
+        if interval == 0 || width == 0 || height == 0 {
+            return None;
+        }
+        let per_row = width.div_ceil(mcu_width);
+        let rows = height.div_ceil(mcu_height);
+        let common = gcd(interval, per_row);
+        let unit_rows = interval / common;
+        let segments = split_segments(data)?;
+        if segments.len() != (per_row * rows).div_ceil(interval) {
+            return None;
+        }
+        Some(Self {
+            height_at: find_height(&header)?,
+            header,
+            height,
+            mcu_height,
+            unit_rows,
+            unit_segments: per_row / common,
+            units: rows.div_ceil(unit_rows),
+            segments,
+        })
+    }
+
+    /// A standalone JPEG of the given units.
+    fn slice(&self, units: std::ops::Range<usize>) -> Option<Vec<u8>> {
+        let last = (units.end * self.unit_segments).min(self.segments.len());
+        let segments = self.segments.get(units.start * self.unit_segments..last)?;
+        let height = u16::try_from(self.row(units.end) - self.row(units.start)).ok()?;
+        let size = segments.iter().map(|s| s.len() + 2).sum::<usize>();
+        let mut out = Vec::with_capacity(self.header.len() + size);
+        out.extend_from_slice(&self.header);
+        out.get_mut(self.height_at..self.height_at + 2)?.copy_from_slice(&height.to_be_bytes());
+        for (i, segment) in segments.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(&[0xff, 0xd0 + ((i - 1) % 8) as u8]);
+            }
+            out.extend_from_slice(segment);
+        }
+        out.extend_from_slice(&[0xff, 0xd9]);
+        Some(out)
+    }
+
+    /// First pixel row of a unit.
+    fn row(&self, unit: usize) -> usize {
+        (unit * self.unit_rows * self.mcu_height).min(self.height)
+    }
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// Offset of the height field in a header made of complete segments.
+fn find_height(header: &[u8]) -> Option<usize> {
+    let mut at = 2;
+    loop {
+        if matches!(header.get(at + 1)?, 0xc0 | 0xc1) {
+            return Some(at + 5);
+        }
+        at += 2 + usize::from(u16::from_be_bytes([*header.get(at + 2)?, *header.get(at + 3)?]));
+    }
+}
+
+/// Splits entropy-coded data at its restart markers. `None` unless they are in sequence and end in EOI.
+fn split_segments(data: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut segments = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    loop {
+        while data.get(at..at + 32).is_some_and(|c| c.iter().fold(true, |ok, &b| ok & (b != 0xff))) {
+            at += 32;
+        }
+        at += data.get(at..)?.iter().position(|&b| b == 0xff)?;
+        match *data.get(at + 1)? {
+            0 => at += 2,
+            0xff => at += 1,
+            marker @ 0xd0..=0xd7 if usize::from(marker - 0xd0) == segments.len() % 8 => {
+                segments.push(&data[start..at]);
+                at += 2;
+                start = at;
+            }
+            0xd9 => {
+                segments.push(&data[start..at]);
+                return Some(segments);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Decodes horizontal bands on separate threads. Each band also decodes the unit above and below it, because
+/// chroma upsampling reads across the seam.
+fn decode_bands(
+    bytes: &[u8],
+    dst: &mut [u8],
+    stride: usize,
+    color: ColorSpace,
+    scale: Option<JpegScale>,
+    threads: usize,
+) -> Option<()> {
+    if threads < 2 {
+        return None;
+    }
+    let jpeg = Restarts::parse(bytes)?;
+    let bands = threads.min(jpeg.units / 4);
+    if bands < 2 {
+        return None;
+    }
+    let scaled = |row: usize| scale.map_or(row, |s| (row * s.numerator()).div_ceil(s.denominator()));
+    std::thread::scope(|s| {
+        let mut rest = dst;
+        let mut workers = Vec::with_capacity(bands);
+        for band in 0..bands {
+            let (first, last) = (jpeg.units * band / bands, jpeg.units * (band + 1) / bands);
+            let (from, to) = (first.saturating_sub(1), (last + 1).min(jpeg.units));
+            let skip = scaled(jpeg.row(first)) - scaled(jpeg.row(from));
+            let rows = scaled(jpeg.row(last)) - scaled(jpeg.row(first));
+            let (out, tail) = std::mem::take(&mut rest).split_at_mut_checked(rows * stride)?;
+            rest = tail;
+            let jpeg = &jpeg;
+            workers.push(s.spawn(move || decode_band(&jpeg.slice(from..to)?, out, stride, skip, color, scale)));
+        }
+        workers.into_iter().try_for_each(|w| w.join().ok()?)
+    })
+}
+
+fn decode_band(
+    bytes: &[u8],
+    out: &mut [u8],
+    stride: usize,
+    skip: usize,
+    color: ColorSpace,
+    scale: Option<JpegScale>,
+) -> Option<()> {
+    let mut decoder = open(bytes, color, true)?;
+    if let Some(scale) = scale {
+        let mut all = pixels::zeroed(decoder.scaled_output_buffer_size(scale)?).ok()?;
+        decoder.decode_scaled_into(scale, &mut all).ok()?;
+        out.copy_from_slice(all.get(skip * stride..skip * stride + out.len())?);
+        return Some(());
+    }
+    decode_rows(&mut decoder, out, stride, skip)
+}
+
+/// Fills `out` with rows after skipping `skip`. `None` when the data ends early, unlike `decode_into`, which
+/// leaves the missing rows untouched.
+fn decode_rows(decoder: &mut Decoder<'_>, out: &mut [u8], stride: usize, skip: usize) -> Option<()> {
+    let mut session = decoder.scanline_output();
+    if session.start().ok()? != ScanlineStatus::Ready {
+        return None;
+    }
+    let mut skipped = 0;
+    while skipped < skip {
+        match session.skip_scanlines(skip - skipped).ok()? {
+            ScanlineReadStatus::RowsProcessed { rows } if rows > 0 => skipped += rows,
+            _ => return None,
+        }
+    }
+    let mut done = 0;
+    while done < out.len() {
+        match read_rows(&mut session, &mut out[done..], stride)? {
+            0 => return None,
+            rows => done += rows * stride,
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode_generic;
+
+    const FILES: [(&str, &[u8]); 8] = [
+        ("rst_420", include_bytes!("../tests/data/rst_420.jpg")),
+        ("rst_422", include_bytes!("../tests/data/rst_422.jpg")),
+        ("rst_444", include_bytes!("../tests/data/rst_444.jpg")),
+        ("grey", include_bytes!("../tests/data/grey.jpg")),
+        ("plain_420", include_bytes!("../tests/data/plain_420.jpg")),
+        ("progressive_420", include_bytes!("../tests/data/progressive_420.jpg")),
+        ("cmyk", include_bytes!("../tests/data/cmyk.jpg")),
+        ("rgb", include_bytes!("../tests/data/rgb.jpg")),
+    ];
+    const SIZE: (usize, usize) = (202, 306);
+
+    fn generic(bytes: &[u8], max_dimension: Option<u32>) -> Vec<u8> {
+        let opts = DecodeOptions { max_dimension, ..Default::default() };
+        decode_generic(bytes, ImageFormat::Jpeg, &opts).unwrap().image.pixels
+    }
+
+    fn worst(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn direct_and_piped_decoding_match_the_generic_path() {
+        for (name, bytes) in FILES {
+            let want = generic(bytes, None);
+            let direct = decode(bytes, &DecodeOptions::default(), 1);
+            if name == "rgb" {
+                assert!(direct.is_none());
+                assert!(crate::decode_bytes(bytes, &DecodeOptions::default()).unwrap().image.pixels == want);
+                continue;
+            }
+            assert!(worst(&direct.unwrap().image.pixels, &want) <= 1, "{name}");
+            for exif in 1..=8 {
+                let o = Orientation::from_exif(exif);
+                let mut piped = vec![0; want.len()];
+                decode_piped(&mut open(bytes, ColorSpace::RGBA, false).unwrap(), &mut piped, SIZE, o).unwrap();
+                let turned = pixels::orient(want.clone(), SIZE.0 as u32, SIZE.1 as u32, o).unwrap().2;
+                assert!(worst(&piped, &turned) <= 1, "{name} exif {exif}");
+            }
+        }
+    }
+
+    #[test]
+    fn bands_match_the_generic_path_without_seams() {
+        for (name, bytes) in &FILES[..4] {
+            let want = generic(bytes, None);
+            for threads in [2, 3, 4, 16] {
+                let mut out = vec![0; want.len()];
+                let done = decode_bands(bytes, &mut out, SIZE.0 * 4, ColorSpace::RGBA, None, threads);
+                assert!(done.is_some(), "{name} x{threads}");
+                assert!(worst(&out, &want) <= 1, "{name} x{threads}");
+            }
+            for scale in [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half] {
+                let mut decoder = open(bytes, ColorSpace::RGB, false).unwrap();
+                let (w, h) = decoder.scaled_dimensions(scale).unwrap();
+                let (mut whole, mut out) = (vec![0; w * h * 3], vec![0; w * h * 3]);
+                decoder.decode_scaled_into(scale, &mut whole).unwrap();
+                decode_bands(bytes, &mut out, w * 3, ColorSpace::RGB, Some(scale), 3).unwrap();
+                assert!(worst(&out, &whole) <= 1, "{name} {scale:?}");
+            }
+        }
+        for (name, bytes) in &FILES[4..] {
+            assert!(Restarts::parse(bytes).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn dct_scaling_looks_like_a_full_decode_and_resize() {
+        for (name, bytes) in &FILES[..7] {
+            for max in [30, 39, 76, 100, 153, 200] {
+                let opts = DecodeOptions { max_dimension: Some(max), ..Default::default() };
+                let (out, want) = (decode(bytes, &opts, 1).unwrap(), generic(bytes, Some(max)));
+                assert_eq!(out.original_size, (202, 306));
+                assert_eq!(out.image.pixels.len(), want.len());
+                let sum: u64 = out.image.pixels.iter().zip(&want).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+                let mean = sum as f64 / want.len() as f64;
+                assert!(mean < 2.0, "{name} at {max}: mean difference {mean}");
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_files_behave_like_the_generic_path() {
+        let limited = DecodeOptions { max_dimension: Some(100), ..Default::default() };
+        for (name, bytes) in FILES {
+            for cut in (0..bytes.len()).step_by(bytes.len() / 25 + 1) {
+                let cut = &bytes[..cut];
+                let fast = crate::decode_bytes(cut, &DecodeOptions::default());
+                let slow = decode_generic(cut, ImageFormat::Jpeg, &DecodeOptions::default());
+                assert_eq!(fast.is_ok(), slow.is_ok(), "{name} cut to {}", cut.len());
+                if let (Ok(fast), Ok(slow)) = (fast, slow) {
+                    assert!(worst(&fast.image.pixels, &slow.image.pixels) <= 1, "{name} cut to {}", cut.len());
+                }
+                let fast = crate::decode_bytes(cut, &limited);
+                assert_eq!(fast.is_ok(), decode_generic(cut, ImageFormat::Jpeg, &limited).is_ok(), "{name}");
+                let mut out = vec![0; SIZE.0 * SIZE.1 * 4];
+                assert!(decode_bands(cut, &mut out, SIZE.0 * 4, ColorSpace::RGBA, None, 4).is_none());
+            }
+        }
+        for (name, bytes) in FILES {
+            let data = bytes.windows(2).position(|w| w == [0xff, 0xda]).unwrap() + 20;
+            for at in (data..bytes.len() - 4).step_by(bytes.len() / 25) {
+                let mut bad = bytes.to_vec();
+                bad[at..at + 3].copy_from_slice(&[0x5a, 0xff, 0x00]);
+                let opts = DecodeOptions::default();
+                let fast = crate::decode_bytes(&bad, &opts).map(|d| d.image);
+                let slow = decode_generic(&bad, ImageFormat::Jpeg, &opts).map(|d| d.image);
+                assert_eq!(fast.is_ok(), slow.is_ok(), "{name} damaged at {at}");
+                if let Ok(slow) = &slow {
+                    let mut out = vec![0; slow.pixels.len()];
+                    if decode_bands(&bad, &mut out, SIZE.0 * 4, ColorSpace::RGBA, None, 4).is_some() {
+                        assert!(worst(&out, &slow.pixels) <= 1, "{name} damaged at {at}, bands");
+                    }
+                    let piped = open(&bad, ColorSpace::RGBA, false)
+                        .and_then(|mut d| decode_piped(&mut d, &mut out, SIZE, Orientation::Normal));
+                    if piped.is_some() && name != "rgb" {
+                        assert!(worst(&out, &slow.pixels) <= 1, "{name} damaged at {at}, piped");
+                    }
+                }
+                if let (Ok(fast), Ok(slow)) = (fast, slow) {
+                    let off = worst(&fast.pixels, &slow.pixels);
+                    assert!(off <= 1, "{name} damaged at {at}: {off}");
+                }
+            }
+        }
+        let mut lost_marker = FILES[0].1.to_vec();
+        let at = lost_marker.windows(2).position(|w| w == [0xff, 0xd3]).unwrap();
+        lost_marker.drain(at..at + 2);
+        assert!(Restarts::parse(&lost_marker).is_none());
+    }
+}

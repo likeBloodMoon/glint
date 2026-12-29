@@ -1,0 +1,12 @@
+[package]
+name = "glint-edit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-core.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+kamadak-exif.workspace = true

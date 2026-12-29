@@ -1,0 +1,10 @@
+[package]
+name = "glint-ui-compare"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-core.workspace = true
+glint-ui-canvas = { path = "../glint-ui-canvas" }
+egui.workspace = true

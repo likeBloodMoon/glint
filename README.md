@@ -1,0 +1,188 @@
+<p align="center">
+  <img src="docs/icon/glint-256.png" width="128" height="128" alt="Glint icon">
+</p>
+
+<h1 align="center">Glint</h1>
+
+<p align="center">
+  A fast, native photo viewer for Windows, written in Rust.<br>
+  One <code>.exe</code>, no installer, no runtime, no library to import.
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/main.png" alt="Glint showing a photo, with the filmstrip below" width="900">
+</p>
+
+Glint opens the picture you double-clicked and gets out of the way. The next picture is already decoded
+when you press the arrow key, RAW files browse as fast as JPEGs, and everything a photo folder needs
+(cull, compare, crop, rotate, rate, move) is one key away.
+
+> Working title, version 0.2. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
+
+## Why it is fast
+
+- **Decoding starts before the window exists.** The file named on the command line is being decoded while
+  Windows is still creating the window.
+- **Something is on screen at once.** The camera's embedded preview is shown within a few milliseconds and
+  replaced by the full picture when it is ready.
+- **The next pictures are already decoded.** Up to five neighbours in the direction you are browsing (and
+  two behind) sit in a cache sized from the PC's memory; files further along are read ahead so they are in
+  the system's file cache. Stale work is cancelled the moment you move on.
+- **Small first upload.** A big picture reaches the GPU as a display-sized copy (made on all cores); the
+  full-resolution texture follows when you zoom in, or a quarter of a second later, for one picture at a time.
+- **No copies.** The decoder's buffer is handed to the GPU as it is.
+- **RAW without the wait.** Camera RAW files are shown through the full-size preview the camera stored
+  inside them.
+- **Lossless where possible.** Turning a JPEG and saving rewrites one tag in the file. Nothing is
+  re-compressed and it takes no time.
+
+### Measure it yourself
+
+Glint has a built-in launch timer. Open a picture, press <kbd>I</kbd>, and the info panel shows how long
+after launch it was on screen. For a proper run (20 warm launches, median, the same method other viewers
+publish), use the script in [`tools/bench.ps1`](tools/bench.ps1):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\bench.ps1 -Image C:\Photos\IMG_0001.jpg -Exe .\glint.exe
+```
+
+## What it does
+
+<p align="center">
+  <img src="docs/screenshots/gallery.png" alt="Gallery view with star ratings and a multi-selection" width="900">
+</p>
+
+**Browse**
+
+- Filmstrip, and a gallery grid (<kbd>G</kbd>) with multi-selection to delete, copy, move, rate or reject
+  many files at once; both are virtualised for folders with tens of thousands of files
+- Smooth zoom about the cursor, drag to pan, double-click for fit / 100 %, pixel grid when zoomed far in
+- Zoom lock (<kbd>L</kbd>): keep zoom and position from picture to picture
+- Slideshow with shuffle and crossfade; animated GIF / APNG / WebP with frame stepping
+- Natural sort order, sort by name, date, size or type; the folder is watched for changes
+
+<p align="center">
+  <img src="docs/screenshots/compare.png" alt="Two similar shots side by side at 100 %, zoomed and panned together" width="900">
+</p>
+
+**Cull**
+
+- Side-by-side compare (<kbd>K</kbd>): two pictures under one camera, zoomed and panned together, to pick
+  the sharper of two shots
+- Star ratings (<kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>5</kbd>) stored in standard XMP sidecar files
+  (`IMG_0001.xmp`) next to the pictures, so the photos themselves are never modified; ratings that
+  Windows Explorer or an editor embedded in a JPEG are shown too
+- Reject (<kbd>X</kbd>) moves a picture into a `_Rejected` subfolder; <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings it back
+- Copy to folder (<kbd>F8</kbd>) and move to folder (<kbd>F7</kbd>), remembering the last folder
+- Recycle Bin delete, rename, copy image / path, paste, show in Explorer, open with, set as wallpaper
+
+<p align="center">
+  <img src="docs/screenshots/crop.png" alt="Cropping a photo with aspect ratio presets" width="900">
+</p>
+
+**Edit**
+
+- Crop (free or fixed ratio), resize with presets, rotate, flip
+- Exposure, contrast, saturation, temperature, gamma, with a live histogram
+- Undo and redo; unsaved edits stay with each picture while Glint is open
+- Save over the original or save a copy; EXIF and colour profile are kept, orientation and the embedded
+  thumbnail are fixed up; JPEG rotation is lossless
+
+<p align="center">
+  <img src="docs/screenshots/info.png" alt="Info panel with EXIF data and histogram" width="900">
+</p>
+
+<p align="center"><sub>Screenshots come from a 2-core test machine without a GPU, so the timings visible in them are far from what a real PC shows. The sample pictures are computer-generated.</sub></p>
+
+**See what is in the file**
+
+- Info panel: file details, EXIF summary, GPS, colour profile, RGB histogram, colour under the cursor
+- Colour management: pictures with an embedded wide-gamut profile (Display P3, Adobe RGB, ProPhoto) are
+  converted to sRGB instead of looking dull
+
+**Formats**
+
+| | |
+|---|---|
+| Everyday | JPEG, PNG, GIF, WebP, BMP, TIFF, ICO |
+| Modern | JPEG XL, HEIC / HEIF and AVIF (through the codecs Windows has installed), SVG |
+| Camera RAW | CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF, SRW (embedded preview; full development through Windows' Raw Image Extension when a file has only a tiny preview) |
+| Graphics work | PSD (flattened, 8-bit), DDS (BC1–BC7, float and 16-bit), TGA, QOI, OpenEXR, Radiance HDR, PNM, farbfeld |
+
+When Windows has no codec for a HEIC or AVIF file, Glint says which free Microsoft Store extension adds it.
+
+**Fits in**
+
+- Ctrl+K command palette, rebindable shortcuts, dark and light theme
+- Optional per-user "Open with" registration, no admin rights: `glint --register` / `glint --unregister`
+- Portable mode: put an empty file named `glint.portable` next to `glint.exe` and settings and thumbnails
+  stay in a `GlintData` folder beside it
+
+## Shortcuts
+
+| | |
+|---|---|
+| Next / previous | <kbd>→</kbd> <kbd>Space</kbd> <kbd>PgDn</kbd> / <kbd>←</kbd> <kbd>Backspace</kbd> <kbd>PgUp</kbd> |
+| Zoom | <kbd>+</kbd> <kbd>-</kbd>, <kbd>0</kbd> fit, <kbd>1</kbd> 100 %, <kbd>Shift</kbd>+<kbd>0</kbd> fill, or the wheel |
+| Gallery | <kbd>G</kbd> (arrows move, Shift or Ctrl select, Enter opens, Esc closes) |
+| Compare | <kbd>K</kbd> (arrows change the active pane, click a pane to make it active) |
+| Rate / reject | <kbd>Alt</kbd>+<kbd>0</kbd>…<kbd>5</kbd> / <kbd>X</kbd> |
+| Copy / move to folder | <kbd>F8</kbd> / <kbd>F7</kbd> |
+| Rotate / flip | <kbd>R</kbd>, <kbd>Shift</kbd>+<kbd>R</kbd> / <kbd>H</kbd>, <kbd>V</kbd> |
+| Crop / resize | <kbd>C</kbd> (Enter applies, Esc cancels) / <kbd>Ctrl</kbd>+<kbd>R</kbd> |
+| Undo / redo | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> |
+| Save / save as | <kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> |
+| Full screen | <kbd>F11</kbd>, <kbd>F</kbd>, <kbd>Enter</kbd> |
+| Filmstrip / info / adjust | <kbd>T</kbd> / <kbd>I</kbd> / <kbd>A</kbd> |
+| Zoom lock / pixel grid | <kbd>L</kbd> / <kbd>Shift</kbd>+<kbd>G</kbd> |
+| Slideshow | <kbd>S</kbd> |
+| Delete / rename | <kbd>Del</kbd> / <kbd>F2</kbd> |
+| Copy image / path | <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> |
+| Command palette | <kbd>Ctrl</kbd>+<kbd>K</kbd> |
+| All shortcuts | <kbd>F1</kbd> |
+
+## Build
+
+```
+cargo build --release -p glint                                   # on Windows
+cargo build --release -p glint --target x86_64-pc-windows-gnu    # cross-compile from Linux (needs mingw-w64)
+cargo test --workspace
+```
+
+All of it is Rust: no C or C++ is compiled. The only external tool is the resource compiler (`rc.exe` or
+`windres`) that stamps the icon and version information into the exe.
+
+## Layout
+
+`app/` is the eframe binary. `crates/glint-core` holds the shared types (image buffer, pan/zoom camera,
+settings, command list). Every other crate does one job and depends only on core:
+
+| Engine | Windows integration | UI (egui) |
+|---|---|---|
+| decode, dds, raw, extra (JPEG XL, SVG, PSD), wic (Windows codecs), color, anim, meta, xmp, folder, cache, loader, thumbs, resize, edit, adjust | fileops, clipboard, shellreg, cli, settings, keymap, slideshow | ui-theme, ui-toolbar, ui-canvas, ui-compare, ui-crop, ui-gallery, ui-filmstrip, ui-infopanel, ui-adjust, ui-dialogs, ui-palette |
+
+Dependencies: eframe/egui 0.31, image 0.25, zune-jpeg, bcdec_rs, jxl-oxide, resvg, psd, moxcms, kamadak-exif,
+arboard, trash, rfd, winreg, windows, windows-sys, serde; embed-resource at build time for the icon,
+version info and manifest.
+
+## Roadmap
+
+- Multi-core JPEG decoding (parallel entropy decoding for files without restart markers), the one large
+  speed step left
+- HDR display and gain-map JPEGs, monitor colour profiles
+- Archive (zip / cbz) browsing, batch convert and rename, multi-page TIFF, printing
+- Tiled display for pictures larger than the GPU's texture limit
+
+## What has and hasn't been tested
+
+Tested: the unit tests of every crate on Linux (the Windows-only crates' tests also run as Windows binaries
+under Wine); a clean compile for `x86_64-pc-windows-gnu`; the app driven by keyboard and mouse on Linux
+under a virtual display; and the real `glint.exe` under Wine.
+
+Not yet tested on real Windows hardware: launch and browsing times (use the benchmark above), HEIC / AVIF /
+RAW development through Windows codecs, the Recycle Bin, Explorer integration, HiDPI scaling and
+multi-monitor window placement, and a native MSVC build.
+
+## Licence
+
+MIT

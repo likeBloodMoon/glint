@@ -1,0 +1,16 @@
+[package]
+name = "glint-decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-core.workspace = true
+glint-color = { path = "../glint-color" }
+glint-dds = { path = "../glint-dds" }
+glint-extra = { path = "../glint-extra" }
+glint-raw = { path = "../glint-raw" }
+glint-wic = { path = "../glint-wic" }
+image.workspace = true
+zune-core = "0.5"
+zune-jpeg = "0.5"

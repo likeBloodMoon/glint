@@ -1,0 +1,57 @@
+[package]
+name = "glint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Glint photo viewer"
+build = "build.rs"
+
+[[bin]]
+name = "glint"
+path = "src/main.rs"
+
+[dependencies]
+glint-core.workspace = true
+eframe.workspace = true
+egui = { workspace = true, features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+glint-ui-crop = { path = "../crates/glint-ui-crop" }
+glint-ui-gallery = { path = "../crates/glint-ui-gallery" }
+glint-ui-compare = { path = "../crates/glint-ui-compare" }
+glint-xmp = { path = "../crates/glint-xmp" }
+glint-decode = { path = "../crates/glint-decode" }
+glint-anim = { path = "../crates/glint-anim" }
+glint-meta = { path = "../crates/glint-meta" }
+glint-folder = { path = "../crates/glint-folder" }
+glint-cache = { path = "../crates/glint-cache" }
+glint-loader = { path = "../crates/glint-loader" }
+glint-thumbs = { path = "../crates/glint-thumbs" }
+glint-resize = { path = "../crates/glint-resize" }
+glint-edit = { path = "../crates/glint-edit" }
+glint-adjust = { path = "../crates/glint-adjust" }
+glint-ui-adjust = { path = "../crates/glint-ui-adjust" }
+glint-settings = { path = "../crates/glint-settings" }
+glint-keymap = { path = "../crates/glint-keymap" }
+glint-fileops = { path = "../crates/glint-fileops" }
+glint-clipboard = { path = "../crates/glint-clipboard" }
+glint-shellreg = { path = "../crates/glint-shellreg" }
+glint-cli = { path = "../crates/glint-cli" }
+glint-slideshow = { path = "../crates/glint-slideshow" }
+glint-ui-theme = { path = "../crates/glint-ui-theme" }
+glint-ui-toolbar = { path = "../crates/glint-ui-toolbar" }
+glint-ui-filmstrip = { path = "../crates/glint-ui-filmstrip" }
+glint-ui-infopanel = { path = "../crates/glint-ui-infopanel" }
+glint-ui-canvas = { path = "../crates/glint-ui-canvas" }
+glint-ui-dialogs = { path = "../crates/glint-ui-dialogs" }
+glint-ui-palette = { path = "../crates/glint-ui-palette" }
+
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+rfd.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_Threading", "Win32_System_SystemInformation"] }
+
+# Linux build exists only to smoke-test the UI under a virtual display.
+[target.'cfg(not(windows))'.dependencies]
+eframe = { workspace = true, features = ["x11"] }

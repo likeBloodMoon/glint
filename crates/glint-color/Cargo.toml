@@ -1,0 +1,8 @@
+[package]
+name = "glint-color"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+moxcms = "0.8"

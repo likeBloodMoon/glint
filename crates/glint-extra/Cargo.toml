@@ -1,0 +1,18 @@
+[package]
+name = "glint-extra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-core.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+imagesize = "0.15"
+jxl-oxide = { version = "0.12", default-features = false, features = ["rayon", "moxcms"] }
+jxl-render = "0.12"
+psd = "0.3"
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+
+[dev-dependencies]
+zune-core = "0.5"
+zune-jpegxl = "0.5"
