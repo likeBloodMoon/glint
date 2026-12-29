@@ -237,6 +237,6 @@ RAW development through Windows codecs, the Recycle Bin, Explorer integration, H
 multi-monitor window placement. The Windows build machine compiles Glint with MSVC and runs the tests,
 but nobody has clicked through that exe yet.
 
-## Licence
+## Author and licence
 
-MIT
+Made by [likeBloodMoon](https://github.com/likeBloodMoon). MIT licence, see [LICENSE](LICENSE).

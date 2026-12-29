@@ -6,6 +6,8 @@ members = ["crates/*", "app"]
 version = "0.5.1"
 edition = "2021"
 license = "MIT"
+authors = ["likeBloodMoon"]
+repository = "https://github.com/likeBloodMoon/glint"
 
 [workspace.dependencies]
 glint-core = { path = "crates/glint-core" }
