@@ -319,12 +319,25 @@ fn decode_job(path: &Path, priority: Priority, shared: &Shared) -> Job {
             Err(e) => Job::Failed(e.to_string()),
         };
     }
+    let started = Instant::now();
     let meta = glint_meta::read_metadata(path).unwrap_or_default();
     if priority == Priority::Current {
         send_preview(path, &meta, shared);
     }
+    let prepared = started.elapsed();
     let albums = shared.albums.lock().ok().and_then(|map| map.get(path).cloned());
-    full_job(path, shared.max_side.load(Ordering::Relaxed), shared.fit_side.load(Ordering::Relaxed), &meta, albums)
+    let job = full_job(path, shared.max_side.load(Ordering::Relaxed), shared.fit_side.load(Ordering::Relaxed), &meta, albums);
+    if tracing() {
+        let ms = |d: Duration| d.as_secs_f32() * 1000.0;
+        eprintln!("[glint] {} ({priority:?}): details and preview {:.0} ms, whole job {:.0} ms", file_name(path), ms(prepared), ms(started.elapsed()));
+    }
+    job
+}
+
+/// `GLINT_TRACE=1` prints timings to stderr.
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GLINT_TRACE").is_some())
 }
 
 /// Tell the UI how big the image is and hand it the camera's embedded preview, so something is on
@@ -342,7 +355,14 @@ fn send_preview(path: &Path, meta: &glint_meta::Metadata, shared: &Shared) {
 
 fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metadata, albums: Option<String>) -> Job {
     let opts = DecodeOptions { max_dimension: Some(max_side), ..Default::default() };
-    match glint_decode::decode_file(path, &opts) {
+    let started = Instant::now();
+    let decoded = glint_decode::decode_file(path, &opts);
+    let how = glint_decode::how_decoded();
+    if tracing() {
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        eprintln!("[glint] {}: read {:.0} ms, decode {:.0} ms ({})", file_name(path), how.read_ms, ms - how.read_ms, how.route);
+    }
+    match decoded {
         Ok(d) => {
             let can_animate = matches!(d.format, ImageFormat::Gif | ImageFormat::Png | ImageFormat::WebP);
             let (profile, converted) = (d.profile.clone(), d.converted);
@@ -355,6 +375,10 @@ fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metada
             if pages > 1 {
                 rows.push(("Pages".to_owned(), pages.to_string()));
             }
+            // Where the time went, for pictures that open slowly.
+            let read = format!("file read in {:.0} ms", how.read_ms);
+            let decoder = if how.route.is_empty() { read } else { format!("{}, {read}", how.route) };
+            rows.push(("Loading".to_owned(), decoder));
             // A picture from a Google Photos export has a small file next to it with what Google knew.
             let mut gps = meta.gps;
             if let Some(details) = glint_takeout::details_for(path) {
@@ -1134,6 +1158,8 @@ impl App {
                 work(path, priority, &shared)
             })
         };
+        // The file from the command line is decoding on its own thread: it gets the machine to itself.
+        loader.hold_background(early.is_some());
         loader.set_waker({
             let ctx = ctx.clone();
             move || ctx.request_repaint()
@@ -2148,6 +2174,7 @@ impl App {
                 Ok((job, ms)) => {
                     let path = self.listing.index_of(&early.path).and_then(|i| self.listing.get(i)).map(|e| e.path.clone());
                     self.early = None;
+                    self.loader.hold_background(false);
                     if let Some(path) = path {
                         self.finish(ctx, path, Priority::Current, job, ms);
                     }
@@ -2155,6 +2182,7 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(4)),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.early = None;
+                    self.loader.hold_background(false);
                     if let Some(path) = self.want.clone().filter(|p| !self.showing(p)) {
                         self.loader.request(path, Priority::Current);
                     }

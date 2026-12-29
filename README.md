@@ -17,7 +17,7 @@ Glint opens the picture you double-clicked and gets out of the way. The next pic
 when you press the arrow key, RAW files browse as fast as JPEGs, and everything a photo folder needs
 (cull, compare, crop, rotate, rate, move) is one key away.
 
-> Working title, version 0.5. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
+> Working title, version 0.5.1. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
 
 ## Why it is fast
 
@@ -34,6 +34,10 @@ when you press the arrow key, RAW files browse as fast as JPEGs, and everything 
   result is checked to be bit-for-bit the same as the single-core decode; any file the fast path is not
   sure about (progressive, CMYK, damaged) takes the ordinary path. Portrait photos are turned upright
   while the bands decode, not in a second pass afterwards.
+- **The picture you are looking at goes first, alone.** A big photo is decoded on every core, so a
+  second decode beside it only slows both down. While the picture on screen is decoding, nothing else
+  starts; decoding ahead runs two pictures at a time, and one worker always stays free for the next
+  picture you turn to.
 - **Small first upload.** A big picture reaches the GPU as a display-sized copy (made on all cores); the
   full-resolution texture follows when you zoom in, or a quarter of a second later, for one picture at a time.
 - **No copies.** The decoder's buffer is handed to the GPU as it is, and when a picture leaves the cache

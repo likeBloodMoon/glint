@@ -49,6 +49,10 @@ struct State<R> {
     /// Source of both tickets and recency stamps.
     counter: u64,
     shutdown: bool,
+    /// Size of the pool.
+    workers: usize,
+    /// Only `Current` jobs may start (see [`Loader::hold_background`]).
+    held: bool,
 }
 
 impl<R> State<R> {
@@ -77,8 +81,32 @@ impl<R> State<R> {
         (seq, true)
     }
 
+    /// The next job that may start now, by these rules:
+    /// - the picture on screen never waits and never shares the machine with a job started after it: while
+    ///   a `Current` job runs, nothing else starts. A big picture is decoded on every core, so a second
+    ///   decode beside it only slows both down.
+    /// - at most [`NEIGHBORS_AT_ONCE`] neighbours are decoded ahead at a time, for the same reason;
+    ///   thumbnails are small and fill the workers that are left,
+    /// - except one, which stays free so that the next picture the user turns to starts at once.
     fn start_next(&mut self) -> Option<(u64, Priority, Arc<Path>)> {
-        let ((priority, _), path) = self.order.pop_last()?;
+        let (&(best, _), _) = self.order.last_key_value()?;
+        let key = if best == Priority::Current {
+            *self.order.last_key_value()?.0
+        } else {
+            if self.held || self.running.iter().any(|job| job.priority == Priority::Current) {
+                return None;
+            }
+            if self.workers > 1 && self.running.len() + 1 >= self.workers {
+                return None;
+            }
+            let neighbors = self.running.iter().filter(|job| job.priority == Priority::Neighbor).count();
+            if best == Priority::Neighbor && neighbors >= NEIGHBORS_AT_ONCE {
+                *self.order.range(..(Priority::Neighbor, 0)).next_back()?.0
+            } else {
+                *self.order.last_key_value()?.0
+            }
+        };
+        let (priority, path) = (key.0, self.order.remove(&key)?);
         let ticket = self.queued.remove(&path)?.ticket;
         self.running.push(Running { ticket, priority, path: path.clone() });
         Some((ticket, priority, path))
@@ -89,6 +117,9 @@ impl<R> State<R> {
         Some(self.running.swap_remove(i))
     }
 }
+
+/// How many neighbouring pictures are decoded ahead at the same time.
+pub const NEIGHBORS_AT_ONCE: usize = 2;
 
 /// Whether a job running at `running` also satisfies a request at `wanted`.
 /// Neighbours and the current image are both full decodes; a thumbnail is not.
@@ -119,11 +150,17 @@ impl<R> Shared<R> {
 
             let mut state = lock(&self.state);
             let job = state.finish(ticket);
-            let (Ok(result), Some(job)) = (outcome, job) else { continue };
+            let (Ok(result), Some(job)) = (outcome, job) else {
+                drop(state);
+                self.available.notify_all();
+                continue;
+            };
             // Same critical section as `finish`: a job is always either pending or pollable.
             state.done.push(Completed { ticket, path: job.path.to_path_buf(), priority: job.priority, result, elapsed });
             let shutdown = state.shutdown;
             drop(state);
+            // Jobs that were held back while this one ran may start now.
+            self.available.notify_all();
             if !shutdown {
                 self.wake();
             }
@@ -169,6 +206,8 @@ impl<R: Send + 'static> Loader<R> {
                 done: Vec::new(),
                 counter: 0,
                 shutdown: false,
+                workers: threads.max(1),
+                held: false,
             }),
             available: Condvar::new(),
             waker: Mutex::new(None),
@@ -221,6 +260,15 @@ impl<R: Send + 'static> Loader<R> {
     /// Takes all finished jobs, oldest first, without waiting for work.
     pub fn poll(&self) -> Vec<Completed<R>> {
         std::mem::take(&mut lock(&self.shared.state).done)
+    }
+
+    /// While held, only `Current` jobs start; neighbours and thumbnails queue up. For the moments when the
+    /// picture on screen is being decoded somewhere else and should have the machine to itself.
+    pub fn hold_background(&self, hold: bool) {
+        lock(&self.shared.state).held = hold;
+        if !hold {
+            self.shared.available.notify_all();
+        }
     }
 
     /// Number of queued and running jobs.
@@ -306,6 +354,121 @@ mod tests {
 
     fn names<R>(done: &[Completed<R>]) -> Vec<&str> {
         done.iter().map(|c| c.path.to_str().unwrap()).collect()
+    }
+
+    /// Workers that hold every job until told to go on, and report how many ran at once.
+    struct Held {
+        loader: Loader<()>,
+        release: Sender<()>,
+        started: Receiver<String>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    fn held(threads: usize) -> Held {
+        let (release, gate) = channel::<()>();
+        let (started_tx, started) = channel();
+        let sync = Mutex::new(started_tx);
+        let gate = Mutex::new(gate);
+        let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let peak_seen = peak.clone();
+        let loader = Loader::new(threads, move |path: &Path, _| {
+            peak_seen.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let _ = lock(&sync).send(path.to_string_lossy().into_owned());
+            // One release lets one job finish.
+            let waited = Instant::now();
+            while lock(&gate).try_recv().is_err() && waited.elapsed() < TIMEOUT {
+                thread::sleep(Duration::from_millis(1));
+            }
+            now.fetch_sub(1, Ordering::SeqCst);
+        });
+        Held { loader, release, started, peak }
+    }
+
+    #[test]
+    fn nothing_starts_beside_the_picture_on_screen() {
+        let h = held(4);
+        h.loader.request(p("shown"), Current);
+        assert_eq!(h.started.recv_timeout(TIMEOUT).unwrap(), "shown");
+        for name in ["next", "previous", "thumb"] {
+            h.loader.request(p(name), if name == "thumb" { Thumbnail } else { Neighbor });
+        }
+        // Three idle workers, three queued jobs, and still nothing may start.
+        assert!(h.started.recv_timeout(Duration::from_millis(150)).is_err());
+        h.release.send(()).unwrap();
+        let mut after: Vec<_> = (0..3).map(|_| h.started.recv_timeout(TIMEOUT).unwrap()).collect();
+        after.sort();
+        assert_eq!(after, ["next", "previous", "thumb"]);
+        (0..3).for_each(|_| h.release.send(()).unwrap());
+        wait_idle(&h.loader);
+    }
+
+    #[test]
+    fn neighbours_are_decoded_a_few_at_a_time_and_thumbnails_fill_the_rest() {
+        let h = held(8);
+        for i in 0..6 {
+            h.loader.request(p(&format!("n{i}")), Neighbor);
+        }
+        let first: Vec<_> = (0..NEIGHBORS_AT_ONCE).map(|_| h.started.recv_timeout(TIMEOUT).unwrap()).collect();
+        assert!(h.started.recv_timeout(Duration::from_millis(150)).is_err(), "a third neighbour started: {first:?}");
+        // A thumbnail is not held back by the neighbours.
+        h.loader.request(p("thumb"), Thumbnail);
+        assert_eq!(h.started.recv_timeout(TIMEOUT).unwrap(), "thumb");
+        // The picture the user turns to goes first, whatever is waiting.
+        h.loader.request(p("shown"), Current);
+        assert_eq!(h.started.recv_timeout(TIMEOUT).unwrap(), "shown");
+        (0..9).for_each(|_| h.release.send(()).unwrap());
+        wait_idle(&h.loader);
+        assert_eq!(h.loader.poll().len(), 8);
+        assert!(h.peak.load(Ordering::SeqCst) <= NEIGHBORS_AT_ONCE + 2);
+    }
+
+    #[test]
+    fn one_worker_stays_free_for_the_picture_the_user_turns_to() {
+        let h = held(4);
+        for i in 0..6 {
+            h.loader.request(p(&format!("t{i}")), Thumbnail);
+        }
+        (0..3).for_each(|_| drop(h.started.recv_timeout(TIMEOUT).unwrap()));
+        assert!(h.started.recv_timeout(Duration::from_millis(150)).is_err(), "thumbnails took every worker");
+        h.loader.request(p("shown"), Current);
+        assert_eq!(h.started.recv_timeout(TIMEOUT).unwrap(), "shown");
+        (0..7).for_each(|_| h.release.send(()).unwrap());
+        wait_idle(&h.loader);
+        assert_eq!(h.loader.poll().len(), 7);
+    }
+
+    #[test]
+    fn held_background_jobs_wait_and_the_shown_picture_does_not() {
+        let h = held(4);
+        h.loader.hold_background(true);
+        h.loader.request(p("next"), Neighbor);
+        h.loader.request(p("thumb"), Thumbnail);
+        assert!(h.started.recv_timeout(Duration::from_millis(150)).is_err());
+        h.loader.request(p("shown"), Current);
+        assert_eq!(h.started.recv_timeout(TIMEOUT).unwrap(), "shown");
+        h.release.send(()).unwrap();
+        assert!(h.started.recv_timeout(Duration::from_millis(150)).is_err());
+        h.loader.hold_background(false);
+        let mut rest = [h.started.recv_timeout(TIMEOUT).unwrap(), h.started.recv_timeout(TIMEOUT).unwrap()];
+        rest.sort();
+        assert_eq!(rest, ["next", "thumb"]);
+        (0..2).for_each(|_| h.release.send(()).unwrap());
+        wait_idle(&h.loader);
+    }
+
+    #[test]
+    fn a_neighbour_the_user_turns_to_holds_the_others_back() {
+        let h = held(4);
+        h.loader.request(p("a"), Neighbor);
+        assert_eq!(h.started.recv_timeout(TIMEOUT).unwrap(), "a");
+        // The user lands on the picture that is already decoding: it now counts as the one on screen.
+        h.loader.request(p("a"), Current);
+        h.loader.request(p("b"), Neighbor);
+        assert!(h.started.recv_timeout(Duration::from_millis(150)).is_err());
+        h.release.send(()).unwrap();
+        assert_eq!(h.started.recv_timeout(TIMEOUT).unwrap(), "b");
+        h.release.send(()).unwrap();
+        wait_idle(&h.loader);
     }
 
     #[test]

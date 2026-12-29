@@ -60,13 +60,41 @@ pub fn decode_file(path: &Path, opts: &DecodeOptions) -> Result<Decoded> {
     if ImageFormat::from_path(path) == ImageFormat::Raw {
         return more::decode_raw(path, opts);
     }
+    let started = std::time::Instant::now();
     let bytes = read_file(path)?;
+    note(|n| *n = HowDecoded { read_ms: started.elapsed().as_secs_f32() * 1000.0, ..Default::default() });
     let format = or_extension(sniff_format(&bytes), path);
     if more::is_system(format) {
         drop(bytes);
         return more::decode_system_file(path, format, opts);
     }
     decode_routed(&bytes, format, opts)
+}
+
+/// How the last [`decode_file`] on this thread went: for the "why did this take so long" question.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HowDecoded {
+    /// Milliseconds spent reading the file from disk.
+    pub read_ms: f32,
+    /// Which JPEG decoder ran, in a few words; empty for other formats.
+    pub route: &'static str,
+}
+
+thread_local! {
+    static HOW: std::cell::Cell<HowDecoded> = const { std::cell::Cell::new(HowDecoded { read_ms: 0.0, route: "" }) };
+}
+
+fn note(change: impl FnOnce(&mut HowDecoded)) {
+    HOW.with(|how| {
+        let mut value = how.get();
+        change(&mut value);
+        how.set(value);
+    });
+}
+
+/// See [`HowDecoded`].
+pub fn how_decoded() -> HowDecoded {
+    HOW.with(std::cell::Cell::get)
 }
 
 /// The whole file, telling Windows it will be read front to back so it reads ahead in bigger steps.

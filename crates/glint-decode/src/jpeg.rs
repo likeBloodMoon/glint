@@ -81,14 +81,18 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions, threads: usize) -> Opti
                 None
             };
             if banded.is_some() {
+                crate::note(|n| n.route = "every core");
                 if applied.swaps_axes() { (h, w, rgba) } else { (w, h, rgba) }
             } else if buffered {
+                crate::note(|n| n.route = "progressive JPEG, one core");
                 decoder.decode_into(&mut rgba).ok()?;
                 pixels::orient(rgba, w, h, applied).ok()?
             } else if threads > 1 {
+                crate::note(|n| n.route = "two cores");
                 decode_piped(&mut decoder, &mut rgba, (width, height), applied)?;
                 if applied.swaps_axes() { (h, w, rgba) } else { (w, h, rgba) }
             } else {
+                crate::note(|n| n.route = "one core");
                 decode_rows(&mut decoder, &mut rgba, width * 4, 0)?;
                 pixels::orient(rgba, w, h, applied).ok()?
             }

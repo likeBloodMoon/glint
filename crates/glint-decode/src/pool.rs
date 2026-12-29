@@ -10,7 +10,7 @@ use std::sync::Mutex;
 /// Smaller buffers are cheap to allocate afresh.
 const MIN_BYTES: usize = 4 << 20;
 const MAX_BUFFERS: usize = 3;
-const MAX_TOTAL_BYTES: usize = 400 << 20;
+const MAX_TOTAL_BYTES: usize = 512 << 20;
 
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
