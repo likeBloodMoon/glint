@@ -63,7 +63,7 @@ struct Harness {
 
 impl Harness {
     fn new(width: f32) -> Self {
-        Self { ctx: Context::default(), size: vec2(width, 800.0) }
+        Self { ctx: Context::default(), size: vec2(width, 900.0) }
     }
 
     fn frame(&self, state: &ToolbarState<'_>, events: Vec<Event>) -> (Vec<Command>, Vec<Shape>) {

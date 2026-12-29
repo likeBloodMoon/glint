@@ -186,7 +186,7 @@ impl Rows<'_> {
         separator(ui);
         self.top_level(ui, &[Rename, CopyTo, MoveTo, BatchConvert, Reject]);
         self.submenu(ui, Submenu::Rating);
-        self.top_level(ui, &[ShowInExplorer, OpenWith, SetWallpaper]);
+        self.top_level(ui, &[Print, ShowInExplorer, OpenWith, SetWallpaper]);
         separator(ui);
         self.top_level(ui, &[ToggleGallery, ToggleCompare]);
         for which in [Submenu::Sort, Submenu::Theme, Submenu::Background] {

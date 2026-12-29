@@ -232,7 +232,29 @@ fn decode_as(bytes: &[u8], format: ImageFormat, opts: &DecodeOptions) -> Result<
             return Ok(decoded);
         }
     }
-    decode_generic(bytes, format, opts)
+    match decode_generic(bytes, format, opts) {
+        // The general TIFF reader refuses palettes, grey with alpha and a few more layouts that scanners write.
+        Err(e) if format == ImageFormat::Tiff => decode_tiff_page(bytes, opts).map_err(|_| e),
+        other => other,
+    }
+}
+
+fn decode_tiff_page(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
+    let mut image = glint_pages::decode(bytes, 0)?;
+    let original_size = (image.width, image.height);
+    if let Some((dw, dh)) = opts.max_dimension.and_then(|max| pixels::fit_within(image.width, image.height, max)) {
+        let size = (image.width as usize, image.height as usize);
+        let small = pixels::downscale::<4>(&image.pixels, size, (dw as usize, dh as usize))?;
+        image = ImageData::from_rgba(dw, dh, small)?;
+    }
+    Ok(Decoded {
+        image,
+        format: ImageFormat::Tiff,
+        original_size,
+        orientation: Orientation::Normal,
+        profile: None,
+        converted: false,
+    })
 }
 
 fn decode_dds(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {

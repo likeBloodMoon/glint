@@ -154,11 +154,28 @@ pub fn open_url(url: &str) -> Result<()> {
 }
 
 fn shell_execute(target: Vec<u16>) -> Result<u32> {
+    shell_verb(None, target)
+}
+
+/// Asks the shell to run `verb` (the default one when `None`) on `target`.
+fn shell_verb(verb: Option<&str>, target: Vec<u16>) -> Result<u32> {
     let target = nul_terminated(target)?;
+    let verb: Option<Vec<u16>> = verb.map(|v| v.encode_utf16().chain(Some(0)).collect());
     let _com = Com::init();
-    // SAFETY: `target` is NUL-terminated; every other pointer may be null.
-    let code = unsafe { ShellExecuteW(null_mut(), null(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    // SAFETY: `target` and `verb` are NUL-terminated and outlive the call; every other pointer may be null.
+    let code = unsafe {
+        ShellExecuteW(null_mut(), verb.as_ref().map_or(null(), |v| v.as_ptr()), target.as_ptr(), null(), null(), SW_SHOWNORMAL)
+    };
     Ok(code as usize as u32)
+}
+
+/// Opens the Windows "Print Pictures" window (or whatever the file type's print action is).
+pub fn print(path: &Path) -> Result<()> {
+    match shell_verb(Some("print"), shell_path(path))? {
+        code if code > 32 => Ok(()),
+        SE_ERR_NOASSOC => Err(GlintError::unsupported("printing this kind of file (Windows has no print action for it)")),
+        code => Err(GlintError::other(format!("Windows could not start printing (shell error {code})."))),
+    }
 }
 
 /// `ShellExecuteW` reports success as any value above 32.

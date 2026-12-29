@@ -15,7 +15,7 @@ jobs:
       # The exe is built and kept first, so a failing test never costs the download.
       - name: Build
         run: cargo build --release -p glint
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: glint-windows
           path: target/release/glint.exe

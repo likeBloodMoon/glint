@@ -21,6 +21,7 @@ glint-ui-compare = { path = "../crates/glint-ui-compare" }
 glint-xmp = { path = "../crates/glint-xmp" }
 glint-batch = { path = "../crates/glint-batch" }
 glint-archive = { path = "../crates/glint-archive" }
+glint-pages = { path = "../crates/glint-pages" }
 glint-decode = { path = "../crates/glint-decode" }
 glint-anim = { path = "../crates/glint-anim" }
 glint-meta = { path = "../crates/glint-meta" }

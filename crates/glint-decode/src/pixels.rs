@@ -188,21 +188,66 @@ pub(crate) fn expand_rgb_in_place(buf: &mut [u8], width: usize) {
     }
 }
 
-/// Writes RGBA8 source rows starting at row `y0` of a `w`x`h` image to their place in the oriented `dst`.
-pub(crate) fn orient_rows(rows: &[u8], y0: usize, (w, h): (usize, usize), orientation: Orientation, dst: &mut [u8]) {
+/// Splits the buffer of an oriented `w`x`h` RGBA8 picture among bands of its source rows, given by their
+/// ascending `bounds` from 0 to `h`. Each band gets its part of every output row it reaches, top to bottom.
+pub(crate) fn split_oriented<'a>(
+    dst: &'a mut [u8],
+    (w, h): (usize, usize),
+    bounds: &[usize],
+    orientation: Orientation,
+) -> Vec<Vec<&'a mut [u8]>> {
+    let sizes: Vec<usize> = bounds.windows(2).map(|b| b[1] - b[0]).collect();
+    let count = sizes.len();
+    // Bands in the order they have in the output, from the top or from the left.
+    let order = |i: usize| if mirrors(orientation).1 { count - 1 - i } else { i };
+    let mut bands: Vec<Vec<&mut [u8]>> = Vec::with_capacity(count);
+    if orientation.swaps_axes() {
+        bands.resize_with(count, || Vec::with_capacity(w));
+        for mut row in dst.chunks_exact_mut(h * 4) {
+            for band in (0..count).map(order) {
+                let (part, rest) = row.split_at_mut(sizes[band] * 4);
+                bands[band].push(part);
+                row = rest;
+            }
+        }
+    } else {
+        bands.extend(sizes.iter().map(|&rows| Vec::with_capacity(rows)));
+        let mut rows = dst.chunks_exact_mut(w * 4);
+        for band in (0..count).map(order) {
+            bands[band].extend(rows.by_ref().take(sizes[band]));
+        }
+    }
+    bands
+}
+
+/// Whether the source is read from right to left, and from bottom to top.
+fn mirrors(orientation: Orientation) -> (bool, bool) {
     use Orientation::*;
+    (
+        matches!(orientation, FlipH | Rotate180 | Transverse | Rotate270),
+        matches!(orientation, FlipV | Rotate180 | Rotate90 | Transverse),
+    )
+}
+
+/// Writes the source rows from `y0` on to where `orientation` puts them. `out` is a band of `h` source rows
+/// from [`split_oriented`], and `y0` counts from its first one.
+pub(crate) fn orient_rows(
+    rows: &[u8],
+    y0: usize,
+    (w, h): (usize, usize),
+    orientation: Orientation,
+    out: &mut [&mut [u8]],
+) {
     let stride = w * 4;
     let count = rows.len() / stride;
-    let mirror_x = matches!(orientation, FlipH | Rotate180 | Transverse | Rotate270);
-    let mirror_y = matches!(orientation, FlipV | Rotate180 | Rotate90 | Transverse);
+    let (mirror_x, mirror_y) = mirrors(orientation);
     if orientation.swaps_axes() {
         let left = if mirror_y { h - y0 - count } else { y0 };
-        for x in 0..w {
-            let dy = if mirror_x { w - 1 - x } else { x };
-            let out = &mut dst[(dy * h + left) * 4..][..count * 4];
-            for (i, d) in out.chunks_exact_mut(4).enumerate() {
+        for (x, row) in out.iter_mut().enumerate() {
+            let sx = if mirror_x { w - 1 - x } else { x };
+            for (i, d) in row[left * 4..][..count * 4].chunks_exact_mut(4).enumerate() {
                 let y = if mirror_y { count - 1 - i } else { i };
-                let s = y * stride + x * 4;
+                let s = y * stride + sx * 4;
                 d.copy_from_slice(&rows[s..s + 4]);
             }
         }
@@ -210,8 +255,7 @@ pub(crate) fn orient_rows(rows: &[u8], y0: usize, (w, h): (usize, usize), orient
     }
     for (i, row) in rows.chunks_exact(stride).enumerate() {
         let y = y0 + i;
-        let dy = if mirror_y { h - 1 - y } else { y };
-        let out = &mut dst[dy * stride..][..stride];
+        let out = &mut *out[if mirror_y { h - 1 - y } else { y }];
         if mirror_x {
             for (d, s) in out.chunks_exact_mut(4).zip(row.chunks_exact(4).rev()) {
                 d.copy_from_slice(s);
@@ -293,18 +337,22 @@ mod tests {
     }
 
     #[test]
-    fn orienting_in_stripes_matches_orienting_at_once() {
+    fn orienting_in_bands_and_stripes_matches_orienting_at_once() {
         let (w, h) = (37, 23);
-        let src = labels(w, h);
+        let (src, size) = (labels(w, h), (w as usize, h as usize));
         for exif in 1..=8 {
             let o = Orientation::from_exif(exif);
-            let mut dst = vec![0; src.len()];
-            let mut y = 0;
-            for rows in src.chunks(w as usize * 4 * 5) {
-                orient_rows(rows, y, (w as usize, h as usize), o, &mut dst);
-                y += 5;
+            for bounds in [&[0, 23][..], &[0, 1, 9, 23], &[0, 12, 22, 23]] {
+                let mut dst = vec![0; src.len()];
+                let bands = split_oriented(&mut dst, size, bounds, o);
+                for (mut band, b) in bands.into_iter().zip(bounds.windows(2)) {
+                    let rows = &src[b[0] * size.0 * 4..b[1] * size.0 * 4];
+                    for (i, stripe) in rows.chunks(size.0 * 4 * 5).enumerate() {
+                        orient_rows(stripe, i * 5, (size.0, b[1] - b[0]), o, &mut band);
+                    }
+                }
+                assert!(dst == orient(src.clone(), w, h, o).unwrap().2, "exif {exif} {bounds:?}");
             }
-            assert!(dst == orient(src.clone(), w, h, o).unwrap().2, "exif {exif}");
         }
     }
 

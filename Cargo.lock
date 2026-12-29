@@ -557,6 +557,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
+name = "bzip2"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+dependencies = [
+ "libbz2-rs-sys",
+]
+
+[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1397,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "glint"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -1418,6 +1427,7 @@ dependencies = [
  "glint-keymap",
  "glint-loader",
  "glint-meta",
+ "glint-pages",
  "glint-resize",
  "glint-settings",
  "glint-shellreg",
@@ -1441,14 +1451,14 @@ dependencies = [
 
 [[package]]
 name = "glint-adjust"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
 ]
 
 [[package]]
 name = "glint-anim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "image",
@@ -1456,17 +1466,18 @@ dependencies = [
 
 [[package]]
 name = "glint-archive"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "glint-core",
  "glint-folder",
+ "sevenz-rust2",
  "zip",
 ]
 
 [[package]]
 name = "glint-batch"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "glint-decode",
@@ -1478,21 +1489,21 @@ dependencies = [
 
 [[package]]
 name = "glint-cache"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "glint-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
 ]
 
 [[package]]
 name = "glint-clipboard"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "glint-core",
@@ -1501,14 +1512,14 @@ dependencies = [
 
 [[package]]
 name = "glint-color"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "moxcms",
 ]
 
 [[package]]
 name = "glint-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1516,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "glint-dds"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bcdec_rs",
  "glint-core",
@@ -1524,12 +1535,13 @@ dependencies = [
 
 [[package]]
 name = "glint-decode"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-color",
  "glint-core",
  "glint-dds",
  "glint-extra",
+ "glint-pages",
  "glint-pjpeg",
  "glint-raw",
  "glint-wic",
@@ -1540,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "glint-edit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "image",
@@ -1549,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "glint-extra"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "glint-core",
@@ -1564,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "glint-fileops"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "trash",
@@ -1573,14 +1585,14 @@ dependencies = [
 
 [[package]]
 name = "glint-folder"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
 ]
 
 [[package]]
 name = "glint-keymap"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1588,19 +1600,29 @@ dependencies = [
 
 [[package]]
 name = "glint-loader"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "glint-meta"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "kamadak-exif",
 ]
 
 [[package]]
+name = "glint-pages"
+version = "0.4.0"
+dependencies = [
+ "glint-core",
+ "glint-edit",
+ "image",
+ "tiff",
+]
+
+[[package]]
 name = "glint-pjpeg"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "image",
  "zune-core",
@@ -1609,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "glint-raw"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "image",
@@ -1617,14 +1639,14 @@ dependencies = [
 
 [[package]]
 name = "glint-resize"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
 ]
 
 [[package]]
 name = "glint-settings"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "serde",
@@ -1633,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "glint-shellreg"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "windows-sys 0.59.0",
@@ -1642,11 +1664,11 @@ dependencies = [
 
 [[package]]
 name = "glint-slideshow"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "glint-thumbs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "image",
@@ -1655,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-adjust"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1663,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-canvas"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1671,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-compare"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1680,14 +1702,14 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-crop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "glint-ui-dialogs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glint-batch",
@@ -1696,21 +1718,21 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-filmstrip"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "glint-ui-gallery"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "glint-ui-infopanel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1718,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-palette"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1726,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-theme"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1735,7 +1757,7 @@ dependencies = [
 
 [[package]]
 name = "glint-ui-toolbar"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glint-core",
@@ -1743,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "glint-wic"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
  "glint-edit",
@@ -1753,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "glint-xmp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glint-core",
 ]
@@ -2461,6 +2483,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
+name = "libbz2-rs-sys"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2545,6 +2573,12 @@ checksum = "0fae87c125b03c1d2c0150c90365d7d6bcc53fb73a9acaef207d2d065860f062"
 dependencies = [
  "imgref",
 ]
+
+[[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
 
 [[package]]
 name = "malloc_buf"
@@ -3337,6 +3371,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ppmd-rust"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4edb17caef3dff99bf51ec861740f49c9f101414b977badc7799eaa8e3f5784c"
+
+[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3786,6 +3826,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "sevenz-rust2"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efc3f083f72b3e6eb599b32659a3fad0297d5b0eb36ba219c56c7143c3fc768d"
+dependencies = [
+ "bzip2",
+ "crc32fast",
+ "js-sys",
+ "lzma-rust2",
+ "ppmd-rust",
+ "wasm-bindgen",
 ]
 
 [[package]]

@@ -23,6 +23,10 @@ pub fn open_with_dialog(_path: &Path) -> Result<()> {
     Err(GlintError::unsupported("the \"Open with\" picker needs Windows"))
 }
 
+pub fn print(_path: &Path) -> Result<()> {
+    Err(GlintError::unsupported("printing needs Windows"))
+}
+
 pub fn open_default(path: &Path) -> Result<()> {
     xdg_open(path.as_os_str())
 }

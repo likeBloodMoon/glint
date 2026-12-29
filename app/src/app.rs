@@ -124,6 +124,8 @@ struct Full {
     profile: Option<String>,
     /// The pixels were converted from that profile to sRGB.
     converted: bool,
+    /// Pages in the file (1 for everything but a multi-page TIFF).
+    pages: usize,
 }
 
 enum Job {
@@ -147,6 +149,8 @@ enum Done {
     /// An archive is fully unpacked, or could not be.
     Archive { name: String, result: Result<glint_archive::Unpacked, String> },
     Anim { path: PathBuf, anim: Option<Animation> },
+    /// Another page of the file on screen was decoded.
+    Page { path: PathBuf, page: usize, result: Result<Box<Full>, String>, ms: f32 },
     Edit { generation: u64, path: Option<PathBuf>, image: ImageData, color: egui::ColorImage },
 }
 
@@ -335,22 +339,14 @@ fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metada
             let (profile, converted) = (d.profile.clone(), d.converted);
             let size = d.image.size();
             let never_clear = matches!(d.format, ImageFormat::Jpeg | ImageFormat::Raw);
-            let opaque = !d.image.is_empty() && (never_clear || !any_translucent(&d.image.pixels));
-            // An opaque image needs no premultiplying, so the decoder's buffer itself becomes the texture
-            // data: no second 100 MB buffer, no copy. Images with transparency keep both forms.
-            let (image, color) = if opaque {
-                match bytemuck::allocation::try_cast_vec::<u8, egui::Color32>(d.image.pixels) {
-                    Ok(pixels) => (None, egui::ColorImage { size: [size.0 as usize, size.1 as usize], pixels }),
-                    Err((_, pixels)) => {
-                        let image = ImageData { width: size.0, height: size.1, pixels };
-                        (Some(Arc::new(image.clone())), color_image_hint(&image, true))
-                    }
-                }
-            } else {
-                let color = color_image(&d.image);
-                (Some(Arc::new(d.image)), color)
-            };
-            let fit = fit_image(&color, fit_side);
+            // RAW files are TIFF containers too, so the name has to agree before the pages are counted.
+            let paged = d.format == ImageFormat::Tiff && ImageFormat::from_path(path) == ImageFormat::Tiff;
+            let pages = if paged { glint_pages::count_file(path) } else { 1 };
+            let mut rows = glint_meta::summary_rows(meta);
+            if pages > 1 {
+                rows.push(("Pages".to_owned(), pages.to_string()));
+            }
+            let (image, color, fit) = pack(d.image, never_clear, fit_side);
             Job::Full(Box::new(Full {
                 image,
                 color: Arc::new(color),
@@ -359,14 +355,62 @@ fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metada
                 format: d.format,
                 original_size: d.original_size,
                 animated: can_animate && glint_anim::is_animated(path),
-                rows: glint_meta::summary_rows(meta),
+                rows,
                 gps: meta.gps,
                 profile,
                 converted,
+                pages,
             }))
         }
         Err(e) => Job::Failed(e.to_string()),
     }
+}
+
+/// Decoded pixels in the forms the viewer keeps: a straight-alpha copy (only for pictures with
+/// transparency), the texture data, and a screen-sized copy of a big picture.
+fn pack(image: ImageData, never_clear: bool, fit_side: u32) -> (Option<Arc<ImageData>>, egui::ColorImage, Option<egui::ColorImage>) {
+    let size = image.size();
+    let opaque = !image.is_empty() && (never_clear || !any_translucent(&image.pixels));
+    // An opaque image needs no premultiplying, so the decoder's buffer itself becomes the texture
+    // data: no second 100 MB buffer, no copy. Images with transparency keep both forms.
+    let (image, color) = if opaque {
+        match bytemuck::allocation::try_cast_vec::<u8, egui::Color32>(image.pixels) {
+            Ok(pixels) => (None, egui::ColorImage { size: [size.0 as usize, size.1 as usize], pixels }),
+            Err((_, pixels)) => {
+                let image = ImageData { width: size.0, height: size.1, pixels };
+                (Some(Arc::new(image.clone())), color_image_hint(&image, true))
+            }
+        }
+    } else {
+        let color = color_image(&image);
+        (Some(Arc::new(image)), color)
+    };
+    let fit = fit_image(&color, fit_side);
+    (image, color, fit)
+}
+
+/// One page of a multi-page file, ready for upload. The file's own details stay with the caller.
+fn page_job(path: &Path, page: usize, max_side: u32, fit_side: u32) -> Result<Box<Full>, String> {
+    let mut image = glint_pages::decode_file(path, page).map_err(|e| e.to_string())?;
+    if let Some(small) = glint_resize::downscale_to_fit(&image, max_side, glint_resize::Filter::Box) {
+        image = small;
+    }
+    let size = image.size();
+    let (image, color, fit) = pack(image, false, fit_side);
+    Ok(Box::new(Full {
+        image,
+        color: Arc::new(color),
+        fit,
+        size,
+        format: ImageFormat::Tiff,
+        original_size: size,
+        animated: false,
+        rows: Vec::new(),
+        gps: None,
+        profile: None,
+        converted: false,
+        pages: 1,
+    }))
 }
 
 /// A decoded image plus its GPU texture, as kept in the cache.
@@ -394,6 +438,8 @@ struct Slot {
     animated: bool,
     /// The pixels were converted to sRGB from the file's own colour profile.
     converted: bool,
+    /// Pages in the file (1 for everything but a multi-page TIFF).
+    pages: usize,
 }
 
 /// CPU-side pixels of a decoded image. For opaque images they start out as the very buffer the texture was
@@ -585,6 +631,11 @@ struct Current {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     shown_at: Instant,
+    /// Page of a multi-page file that is on screen (0-based).
+    page: usize,
+    /// Page the user asked for; differs from `page` while it is being decoded.
+    page_wanted: usize,
+    page_busy: bool,
 }
 
 /// Two pictures side by side under one camera.
@@ -626,6 +677,9 @@ impl Current {
             undo: Vec::new(),
             redo: Vec::new(),
             shown_at: Instant::now(),
+            page: 0,
+            page_wanted: 0,
+            page_busy: false,
         }
     }
 
@@ -837,6 +891,11 @@ fn open_error(path: &Path, reason: &str) -> String {
     format!("Can't open {name}\nThe file may be damaged or not really an image.\n({reason})")
 }
 
+/// Where the copies handed to the print window live until the next start.
+fn print_dir() -> PathBuf {
+    std::env::temp_dir().join("Glint print")
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -1002,6 +1061,7 @@ impl App {
         std::thread::spawn(|| {
             let root = glint_settings::data_dir().join("archives");
             glint_archive::prune(&root, Duration::from_secs(14 * 24 * 3600), 4 << 30);
+            let _ = std::fs::remove_dir_all(print_dir());
         });
         let (warm_tx, warm_rx) = mpsc::channel::<PathBuf>();
         std::thread::spawn(move || {
@@ -1594,6 +1654,12 @@ impl App {
     }
 
     fn upload(&mut self, ctx: &egui::Context, path: &Path, full: Full, decode_ms: f32) -> Slot {
+        let slot = Self::make_slot(ctx, full, decode_ms);
+        self.cache.insert(path.to_path_buf(), slot.clone(), slot.bytes());
+        slot
+    }
+
+    fn make_slot(ctx: &egui::Context, full: Full, decode_ms: f32) -> Slot {
         let pixel_bytes = full.size.0 as usize * full.size.1 as usize * 4;
         // A big image shows through its screen-sized copy; the full texture follows only if needed.
         let (tex_image, tex_scale, mut bytes) = match full.fit {
@@ -1611,7 +1677,7 @@ impl App {
             Some(image) => Pixels::owned(image),
             None => Pixels::shared(full.color, full.size),
         };
-        let slot = Slot {
+        Slot {
             tex: ctx.load_texture("image", tex_image, tex_options(false)),
             tex_scale,
             full: Rc::new(RefCell::new(None)),
@@ -1633,9 +1699,84 @@ impl App {
             gps: full.gps,
             animated: full.animated,
             converted: full.converted,
+            pages: full.pages,
+        }
+    }
+
+    /// Step through the pages of a multi-page file.
+    fn turn_page(&mut self, ctx: &egui::Context, step: isize) {
+        let Some(cur) = &mut self.current else { return };
+        let pages = cur.slot.pages;
+        if pages < 2 {
+            return;
+        }
+        if cur.dirty() {
+            return self.toasts.push(ToastKind::Info, "Save or undo your changes before turning the page");
+        }
+        let wanted = cur.page_wanted.saturating_add_signed(step).min(pages - 1);
+        if wanted != cur.page_wanted {
+            cur.page_wanted = wanted;
+            self.load_page(ctx);
+        }
+    }
+
+    /// Decode the wanted page in the background, one page at a time however fast the key repeats.
+    fn load_page(&mut self, ctx: &egui::Context) {
+        let Some(cur) = &mut self.current else { return };
+        let Some(path) = cur.path.clone() else { return };
+        if cur.page_busy || cur.page_wanted == cur.page {
+            return;
+        }
+        cur.page_busy = true;
+        let page = cur.page_wanted;
+        let (max_side, fit_side) =
+            (self.shared.max_side.load(Ordering::Relaxed), self.shared.fit_side.load(Ordering::Relaxed));
+        let (tx, ctx) = (self.done_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = catch_unwind(|| page_job(&path, page, max_side, fit_side))
+                .unwrap_or_else(|_| Err("this page could not be read".to_owned()));
+            let _ = tx.send(Done::Page { path, page, result, ms: started.elapsed().as_secs_f32() * 1000.0 });
+            ctx.request_repaint();
+        });
+    }
+
+    /// A page arrived: put it on screen in place of the one before.
+    fn show_page(&mut self, ctx: &egui::Context, path: &Path, page: usize, result: Result<Box<Full>, String>, ms: f32) {
+        let Some(cur) = self.current.as_mut().filter(|c| c.path.as_deref() == Some(path)) else { return };
+        cur.page_busy = false;
+        let outcome = match result {
+            Ok(full) if !cur.dirty() => {
+                let mut slot = Self::make_slot(ctx, *full, ms);
+                let mut rows: Vec<_> = cur.slot.rows.iter().filter(|(label, _)| label != "Page").cloned().collect();
+                rows.push(("Page".to_owned(), format!("{} of {}", page + 1, cur.slot.pages)));
+                (slot.pages, slot.rows, slot.gps) = (cur.slot.pages, Arc::new(rows), cur.slot.gps);
+                let resized = slot.original_size != cur.slot.original_size;
+                cur.slot.release_full();
+                cur.slot = slot;
+                cur.page = page;
+                (cur.edited, cur.preview, cur.hist) = (None, None, None);
+                cur.undo.clear();
+                cur.redo.clear();
+                Ok(resized.then(|| cur.size()))
+            }
+            Ok(_) => {
+                cur.page_wanted = cur.page;
+                Ok(None)
+            }
+            Err(e) => {
+                cur.page_wanted = cur.page;
+                Err(format!("Page {}: {e}", page + 1))
+            }
         };
-        self.cache.insert(path.to_path_buf(), slot.clone(), slot.bytes());
-        slot
+        match outcome {
+            Ok(Some(size)) => self.enter_view(size),
+            Ok(None) => {}
+            Err(text) => self.toasts.push(ToastKind::Error, text),
+        }
+        self.set_title(ctx);
+        // The key may have been pressed again while this page was decoding.
+        self.load_page(ctx);
     }
 
     fn activate(&mut self, ctx: &egui::Context, path: &Path, slot: Slot) {
@@ -1652,6 +1793,9 @@ impl App {
                 let _ = tx.send(Done::Anim { path, anim });
                 ctx.request_repaint();
             });
+        }
+        if slot.pages > 1 {
+            self.toasts.push(ToastKind::Info, format!("{} pages: press . and , to turn them", slot.pages));
         }
         let mut current = Current::new(Some(path.to_path_buf()), name, size, modified, slot);
         // Set the outgoing picture's edits aside first: it may be this very file coming back.
@@ -1694,7 +1838,12 @@ impl App {
 
     fn set_title(&mut self, ctx: &egui::Context) {
         let pending = self.want.as_ref().and_then(|_| self.listing.get(self.index)).map(|e| e.name.as_str());
-        let title = match self.current.as_ref().map(|c| c.name.as_str()).or(pending) {
+        let paged = self
+            .current
+            .as_ref()
+            .filter(|c| c.slot.pages > 1)
+            .map(|c| format!("{} (page {} of {})", c.name, c.page + 1, c.slot.pages));
+        let title = match paged.as_deref().or(self.current.as_ref().map(|c| c.name.as_str())).or(pending) {
             Some(name) => format!("{name} - Glint"),
             None => "Glint".to_owned(),
         };
@@ -1972,6 +2121,7 @@ impl App {
                         None => self.toasts.push(ToastKind::Success, format!("Moved {count} files to {place}")),
                     }
                 }
+                Done::Page { path, page, result, ms } => self.show_page(ctx, &path, page, result, ms),
                 Done::Anim { path, anim } => {
                     let Some(cur) = self.current.as_mut().filter(|c| c.path.as_deref() == Some(path.as_path())) else {
                         continue;
@@ -2309,7 +2459,7 @@ impl App {
                 Next | Prev | First | Last | GoTo(_) if compare.active == 1 => return self.compare_go(&cmd),
                 Undo if !self.last_reject.is_empty() => {}
                 // Two pictures are on screen: commands that change one picture's pixels wait.
-                RotateCw | RotateCcw | FlipH | FlipV | ToggleCrop | Undo | Redo | Save | SaveAs | Resize | SetWallpaper
+                RotateCw | RotateCcw | FlipH | FlipV | ToggleCrop | Undo | Redo | Save | SaveAs | Resize | SetWallpaper | Print
                 | ToggleAdjust | ToggleInfo | Paste | ToggleSlideshow | ToggleAnimation | NextFrame | PrevFrame => return,
                 ToggleGallery | OpenFileDialog | OpenPath(_) => self.end_compare(),
                 _ => {}
@@ -2327,7 +2477,7 @@ impl App {
                 Undo if !self.last_reject.is_empty() => {}
                 // Commands about the one picture on the canvas make no sense while the grid covers it.
                 ZoomFit | ZoomFill | ZoomActual | RotateCw | RotateCcw | FlipH | FlipV | ToggleCrop | Undo | Redo | Save
-                | SaveAs | Resize | CopyImage | SetWallpaper | ToggleAdjust | ToggleInfo | ToggleAnimation | NextFrame
+                | SaveAs | Resize | CopyImage | SetWallpaper | Print | ToggleAdjust | ToggleInfo | ToggleAnimation | NextFrame
                 | PrevFrame | Paste | ToggleFilmstrip | ToggleZoomLock | TogglePixelGrid | ToggleCompare => return,
                 ToggleSlideshow => self.gallery_open = false,
                 _ => {}
@@ -2464,6 +2614,8 @@ impl App {
                         NextFrame => player.step(1),
                         _ => player.step(-1),
                     }
+                } else if cmd != ToggleAnimation {
+                    self.turn_page(ctx, if cmd == NextFrame { 1 } else { -1 });
                 }
             }
             Delete => {
@@ -2546,6 +2698,7 @@ impl App {
                 }
             }
             SetWallpaper => self.set_wallpaper(ctx),
+            Print => self.print(ctx),
             SetSort(key) => {
                 self.settings.sort = key;
                 self.resort(ctx);
@@ -2622,10 +2775,15 @@ impl App {
     fn save(&mut self, ctx: &egui::Context, confirmed: bool) {
         let Some(cur) = self.editable() else { return };
         let (path, dirty, animated, source) = (cur.path.clone(), cur.dirty(), cur.slot.animated, cur.source());
-        let edit = cur.edit;
+        let (edit, pages) = (cur.edit, cur.slot.pages);
         let Some(path) = path else { return self.save_as(ctx) };
         if !dirty {
             return self.toasts.push(ToastKind::Info, "No changes to save");
+        }
+        if pages > 1 {
+            // Writing this page over the file would throw the other pages away.
+            self.toasts.push(ToastKind::Info, "This file has several pages: the changed page is saved as a new file");
+            return self.save_as(ctx);
         }
         let format = SaveFormat::from_path(&path, self.settings.jpeg_quality);
         let Some(format) = format.filter(|_| !animated) else { return self.save_as(ctx) };
@@ -2927,7 +3085,7 @@ impl App {
             }
             None => (None, "clipboard.png".to_owned()),
         };
-        let (source, original, edit) = (cur.source(), cur.path.clone(), cur.edit);
+        let (source, original, edit, pages) = (cur.source(), cur.path.clone(), cur.edit, cur.slot.pages);
         let Some(mut target) = crate::native::save_image(dir, &suggested, SaveFormat::all()) else { return };
         let format = SaveFormat::from_path(&target, quality).unwrap_or_else(|| {
             // An extension Glint cannot write: the bytes will be PNG, so the name has to say so.
@@ -2942,10 +3100,38 @@ impl App {
         // Saving over the file on screen is a plain Save: its edits end up in the file.
         let same = |a: &Path, b: &Path| a == b || self.listing.index_of(a).is_some_and(|i| self.listing.index_of(b) == Some(i));
         let in_place = original.as_deref().is_some_and(|o| same(o, &target));
+        if in_place && pages > 1 {
+            return self.toasts.push(ToastKind::Error, "Pick another name: saving over this file would drop its other pages");
+        }
         let ok = format!("Saved {}", file_name(&target));
         self.spawn(ctx, ok, Some(target.clone()), in_place.then_some(edit), move || {
             let keep_profile = !source.converted;
             source.with_pixels(|pixels| glint_edit::save_with_options(pixels, &target, format, original.as_deref(), keep_profile))
+        });
+    }
+
+    /// Hand the picture to Windows' print window: the file itself when that shows what is on screen,
+    /// otherwise a temporary copy with the edits in it.
+    fn print(&mut self, ctx: &egui::Context) {
+        let Some(cur) = &self.current else { return };
+        let printable = |p: &Path| {
+            matches!(
+                ImageFormat::from_path(p),
+                ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Bmp | ImageFormat::Tiff | ImageFormat::Gif
+            )
+        };
+        if let Some(path) = cur.path.clone().filter(|p| !cur.dirty() && cur.page == 0 && printable(p)) {
+            let result = glint_fileops::print(&path);
+            return self.report(result, "");
+        }
+        let stem = Path::new(&cur.name).file_stem().map_or_else(|| "picture".to_owned(), |s| s.to_string_lossy().into_owned());
+        let (source, dir) = (cur.source(), print_dir());
+        self.spawn(ctx, "", None, None, move || {
+            std::fs::create_dir_all(&dir)?;
+            let target = dir.join(format!("{stem}.jpg"));
+            let format = SaveFormat::Jpeg { quality: 95 };
+            source.with_pixels(|pixels| glint_edit::save_with_options(pixels, &target, format, None, true))?;
+            glint_fileops::print(&target)
         });
     }
 
@@ -2989,6 +3175,7 @@ impl App {
                     gps: None,
                     animated: false,
                     converted: false,
+                    pages: 1,
                 };
                 self.want = None;
                 self.gallery_open = false;
@@ -3019,6 +3206,10 @@ impl App {
             let pending_name = self.listing.get(self.index).map_or("", |e| e.name.as_str());
             let focused_name = self.listing.get(self.gallery_focus).map_or("", |e| e.name.as_str());
             let focus_mark = self.single_target().map(|p| self.mark_of(&p));
+            // A multi-page file says which page is up, where the title bar may be hidden.
+            let paged_name = settled
+                .filter(|c| c.slot.pages > 1)
+                .map(|c| format!("{}  \u{b7}  page {} of {}", c.name, c.page_wanted + 1, c.slot.pages));
             // With the right-hand compare pane active the bar describes that picture.
             let compared = self.compare.as_ref().filter(|c| c.active == 1).map(|c| (file_name(&c.other), self.listing.index_of(&c.other)));
             let state = ToolbarState {
@@ -3026,7 +3217,7 @@ impl App {
                 file_name: match (settled, &compared) {
                     _ if self.gallery_open => focused_name,
                     (_, Some((name, _))) => name.as_str(),
-                    (Some(c), None) => c.name.as_str(),
+                    (Some(c), None) => paged_name.as_deref().unwrap_or(c.name.as_str()),
                     (None, None) => pending_name,
                 },
                 index: match &compared {

@@ -1,3 +1,5 @@
+mod sevenz;
+
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;

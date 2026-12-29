@@ -198,6 +198,11 @@ pub fn open_with_dialog(path: &Path) -> Result<()> {
     platform::open_with_dialog(&existing(path)?)
 }
 
+/// Hands the picture to Windows' own print window, without blocking the caller.
+pub fn print(path: &Path) -> Result<()> {
+    platform::print(&existing(path)?)
+}
+
 /// Opens the file with its associated app.
 pub fn open_default(path: &Path) -> Result<()> {
     platform::open_default(&existing(path)?)

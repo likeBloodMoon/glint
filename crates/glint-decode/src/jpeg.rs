@@ -16,9 +16,11 @@ const MIN_PARALLEL_PIXELS: usize = 1 << 20;
 /// More than the tallest stripe the decoder hands out at once.
 const MAX_STRIPE_ROWS: usize = 32;
 const CHUNK_ROWS: usize = 64;
-/// Bands are turned in a second pass over the whole picture, which `decode_piped` does without. With fewer
-/// threads than this it wins, unless restart markers save the bands the search for MCU rows.
-const MIN_TURNED_THREADS: usize = 4;
+/// Rows decoded before they are turned. More of them write longer runs at a time but need more cache.
+const TURNED_ROWS: usize = 128;
+/// With fewer threads than this `decode_piped` is at least as fast for pictures that need turning, unless
+/// restart markers save the bands the search for MCU rows.
+const MIN_TURNED_THREADS: usize = 3;
 
 type Decoder<'a> = JpegDecoder<ZCursor<&'a [u8]>>;
 
@@ -71,11 +73,15 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions, threads: usize) -> Opti
         }
         None => {
             let mut rgba = pixels::zeroed(width * height * 4).ok()?;
-            let banded = applied == Orientation::Normal
-                || threads >= MIN_TURNED_THREADS
-                || Restarts::parse(bytes).is_some();
-            if banded && decode_bands(bytes, &mut rgba, width * 4, ColorSpace::RGBA, None, threads).is_some() {
-                pixels::orient(rgba, w, h, applied).ok()?
+            let banded = if applied == Orientation::Normal {
+                decode_bands(bytes, &mut rgba, width * 4, ColorSpace::RGBA, None, threads)
+            } else if threads >= MIN_TURNED_THREADS || (threads > 1 && Restarts::parse(bytes).is_some()) {
+                decode_turned_bands(bytes, &mut rgba, (width, height), applied, threads)
+            } else {
+                None
+            };
+            if banded.is_some() {
+                if applied.swaps_axes() { (h, w, rgba) } else { (w, h, rgba) }
             } else if buffered {
                 decoder.decode_into(&mut rgba).ok()?;
                 pixels::orient(rgba, w, h, applied).ok()?
@@ -166,8 +172,9 @@ fn decode_piped(
             recycle.send(pixels::zeroed(stride * CHUNK_ROWS).ok()?).ok()?;
         }
         s.spawn(move || {
+            let mut out = pixels::split_oriented(dst, (w, h), &[0, h], orientation).remove(0);
             for (y, rows, chunk) in chunks {
-                pixels::orient_rows(&chunk[..rows * stride], y, (w, h), orientation, dst);
+                pixels::orient_rows(&chunk[..rows * stride], y, (w, h), orientation, &mut out);
                 // Fails once the decoder is done, while the last chunks are still being written.
                 let _ = recycle.send(chunk);
             }
@@ -401,16 +408,23 @@ impl<'a> Sliceable<'a> {
     }
 }
 
-/// Decodes horizontal bands on separate threads. Each band also decodes the unit above and below it, because
-/// chroma upsampling reads across the seam.
-fn decode_bands(
+/// A band as one thread decodes it: together with the unit above and below, because chroma upsampling reads
+/// across the seam.
+struct Band {
+    units: std::ops::Range<usize>,
+    /// Pixel rows to drop at the top.
+    skip: usize,
+    /// Pixel rows to keep.
+    rows: usize,
+}
+
+/// Prepares decoding in up to `threads` bands. `None` if the file or its size does not allow at least two.
+fn plan_bands(
     bytes: &[u8],
-    dst: &mut [u8],
-    stride: usize,
-    color: ColorSpace,
+    width: usize,
     scale: Option<JpegScale>,
     threads: usize,
-) -> Option<()> {
+) -> Option<(Sliceable<'_>, Vec<Band>)> {
     if threads < 2 {
         return None;
     }
@@ -420,24 +434,87 @@ fn decode_bands(
     if bands < 2 {
         return None;
     }
-    let bounds = jpeg.split(bands, stride / color.num_components());
-    let scaled = |row: usize| scale.map_or(row, |s| (row * s.numerator()).div_ceil(s.denominator()));
+    let row = |unit: usize| {
+        let row = jpeg.row(unit);
+        scale.map_or(row, |s| (row * s.numerator()).div_ceil(s.denominator()))
+    };
+    let bounds = jpeg.split(bands, width);
+    let bands = bounds.windows(2).map(|band| {
+        let units = band[0].saturating_sub(1)..(band[1] + 1).min(units);
+        Band { skip: row(band[0]) - row(units.start), rows: row(band[1]) - row(band[0]), units }
+    });
+    let bands = bands.collect();
+    Some((jpeg, bands))
+}
+
+/// Decodes horizontal bands on separate threads.
+fn decode_bands(
+    bytes: &[u8],
+    dst: &mut [u8],
+    stride: usize,
+    color: ColorSpace,
+    scale: Option<JpegScale>,
+    threads: usize,
+) -> Option<()> {
+    let (jpeg, bands) = plan_bands(bytes, stride / color.num_components(), scale, threads)?;
     std::thread::scope(|s| {
         let mut rest = dst;
-        let mut workers = Vec::with_capacity(bands);
-        for band in bounds.windows(2) {
-            let (first, last) = (band[0], band[1]);
-            let (from, to) = (first.saturating_sub(1), (last + 1).min(units));
-            let skip = scaled(jpeg.row(first)) - scaled(jpeg.row(from));
-            let rows = scaled(jpeg.row(last)) - scaled(jpeg.row(first));
+        let mut workers = Vec::with_capacity(bands.len());
+        for Band { units, skip, rows } in bands {
             let (out, tail) = std::mem::take(&mut rest).split_at_mut_checked(rows * stride)?;
             rest = tail;
             let jpeg = &jpeg;
-            workers.push(s.spawn(move || decode_band(&jpeg.slice(from..to)?, out, stride, skip, color, scale)));
+            workers.push(s.spawn(move || decode_band(&jpeg.slice(units)?, out, stride, skip, color, scale)));
         }
         workers.into_iter().try_for_each(|w| w.join().ok()?)?;
         rest.is_empty().then_some(())
     })
+}
+
+/// Like [`decode_bands`] in RGBA at full size, but each thread puts its rows where `orientation` wants them.
+fn decode_turned_bands(
+    bytes: &[u8],
+    dst: &mut [u8],
+    (w, h): (usize, usize),
+    orientation: Orientation,
+    threads: usize,
+) -> Option<()> {
+    let (jpeg, bands) = plan_bands(bytes, w, None, threads)?;
+    let mut bounds = vec![0];
+    bounds.extend(bands.iter().scan(0, |y, band| {
+        *y += band.rows;
+        Some(*y)
+    }));
+    if bounds.last() != Some(&h) {
+        return None;
+    }
+    let parts = pixels::split_oriented(dst, (w, h), &bounds, orientation);
+    std::thread::scope(|s| {
+        let mut workers = Vec::with_capacity(bands.len());
+        for (band, mut out) in bands.into_iter().zip(parts) {
+            let jpeg = &jpeg;
+            workers.push(s.spawn(move || {
+                let bytes = jpeg.slice(band.units)?;
+                let mut decoder = open(&bytes, ColorSpace::RGBA, true)?;
+                let mut session = start_at(&mut decoder, band.skip)?;
+                let mut chunk = pixels::zeroed(w * 4 * TURNED_ROWS).ok()?;
+                let mut y = 0;
+                while y < band.rows {
+                    let rows = read_rows(&mut session, &mut chunk, w * 4)?.min(band.rows - y);
+                    if rows == 0 {
+                        return None;
+                    }
+                    pixels::orient_rows(&chunk[..rows * w * 4], y, (w, band.rows), orientation, &mut out);
+                    y += rows;
+                }
+                Some(())
+            }));
+        }
+        workers.into_iter().try_for_each(|w| w.join().ok()?)
+    })?;
+    #[cfg(test)]
+    tests::TURNED_IN_BANDS.set(tests::TURNED_IN_BANDS.get() + 1);
+    Some(())
 }
 
 fn decode_band(
@@ -458,9 +535,11 @@ fn decode_band(
     decode_rows(&mut decoder, out, stride, skip)
 }
 
-/// Fills `out` with rows after skipping `skip`. `None` when the data ends early, unlike `decode_into`, which
-/// leaves the missing rows untouched.
-fn decode_rows(decoder: &mut Decoder<'_>, out: &mut [u8], stride: usize, skip: usize) -> Option<()> {
+/// Starts reading rows at row `skip`.
+fn start_at<'d, 'b>(
+    decoder: &'d mut Decoder<'b>,
+    skip: usize,
+) -> Option<ScanlineDecodeSession<'d, ZCursor<&'b [u8]>>> {
     let mut session = decoder.scanline_output();
     if session.start().ok()? != ScanlineStatus::Ready {
         return None;
@@ -472,6 +551,13 @@ fn decode_rows(decoder: &mut Decoder<'_>, out: &mut [u8], stride: usize, skip: u
             _ => return None,
         }
     }
+    Some(session)
+}
+
+/// Fills `out` with rows after skipping `skip`. `None` when the data ends early, unlike `decode_into`, which
+/// leaves the missing rows untouched.
+fn decode_rows(decoder: &mut Decoder<'_>, out: &mut [u8], stride: usize, skip: usize) -> Option<()> {
+    let mut session = start_at(decoder, skip)?;
     let mut done = 0;
     while done < out.len() {
         match read_rows(&mut session, &mut out[done..], stride)? {
@@ -498,6 +584,11 @@ mod tests {
         ("rgb", include_bytes!("../tests/data/rgb.jpg")),
     ];
     const SIZE: (usize, usize) = (202, 306);
+
+    thread_local! {
+        /// Counts the pictures this thread has decoded with `decode_turned_bands`.
+        pub(super) static TURNED_IN_BANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn generic(bytes: &[u8], max_dimension: Option<u32>) -> Vec<u8> {
         let opts = DecodeOptions { max_dimension, ..Default::default() };
@@ -703,11 +794,115 @@ mod tests {
         }
     }
 
+    fn with_orientation(jpeg: &[u8], exif: u8) -> Vec<u8> {
+        let mut app1 = *b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x01\0\0\0\0\0\0";
+        app1[29] = exif;
+        [&jpeg[..2], &app1, &jpeg[2..]].concat()
+    }
+
+    /// The same picture with a restart marker after every MCU row.
+    fn with_restarts(jpeg: &[u8]) -> Vec<u8> {
+        let index = RowIndex::build(jpeg, 1).unwrap();
+        let (width, height) = open(jpeg, ColorSpace::RGBA, false).unwrap().dimensions().unwrap();
+        let mut out = Vec::new();
+        for row in 0..index.mcu_rows() {
+            let slice = index.slice(row..row + 1).unwrap();
+            let sos = slice.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+            let data = sos + 2 + usize::from(slice[sos + 3]);
+            if row == 0 {
+                let frame = find_height(&slice).unwrap() - 5;
+                let sampling = slice[frame + 10..].chunks_exact(3).take(usize::from(slice[frame + 9]));
+                let mcu_width = 8 * usize::from(sampling.map(|c| c[1] >> 4).max().unwrap());
+                let interval = (width.div_ceil(mcu_width) as u16).to_be_bytes();
+                out.extend_from_slice(&slice[..sos]);
+                out[frame + 5..frame + 7].copy_from_slice(&(height as u16).to_be_bytes());
+                out.extend_from_slice(&[0xff, 0xdd, 0, 4, interval[0], interval[1]]);
+                out.extend_from_slice(&slice[sos..data]);
+            } else {
+                out.extend_from_slice(&[0xff, 0xd0 + ((row - 1) % 8) as u8]);
+            }
+            out.extend_from_slice(&slice[data..slice.len() - 2]);
+        }
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    /// Compares turning in bands with a sequential decode turned afterwards, to the bit.
+    fn assert_turned_bands_exact(name: &str, bytes: &[u8]) {
+        let mut decoder = open(bytes, ColorSpace::RGBA, false).unwrap();
+        let (w, h) = decoder.dimensions().unwrap();
+        let mut upright = vec![0; w * h * 4];
+        decode_rows(&mut decoder, &mut upright, w * 4, 0).unwrap();
+        let units = Sliceable::open(bytes, 1).unwrap().units();
+        let mut out = vec![0; upright.len()];
+        for exif in 1..=8 {
+            let o = Orientation::from_exif(exif);
+            let want = pixels::orient(upright.clone(), w as u32, h as u32, o).unwrap().2;
+            for threads in [2, 3, 4, 8, 16] {
+                out.fill(0);
+                let done = decode_turned_bands(bytes, &mut out, (w, h), o, threads);
+                assert_eq!(done.is_some(), units >= 8, "{name} exif {exif} x{threads}");
+                assert!(done.is_none() || out == want, "{name} exif {exif} x{threads}");
+            }
+        }
+    }
+
+    const SAMPLINGS: [&str; 5] = [
+        "-sampling-factor 1x1",
+        "-sampling-factor 2x1",
+        "-sampling-factor 2x2",
+        "-sampling-factor 1x2",
+        "-colorspace Gray",
+    ];
+
+    #[test]
+    fn bands_turn_the_picture_exactly() {
+        for (name, bytes) in &FILES[..5] {
+            assert_turned_bands_exact(name, bytes);
+        }
+        for (w, h) in [(1, 1), (17, 9), (250, 133), (1001, 777)] {
+            for sampling in SAMPLINGS {
+                let Some(jpeg) = magick(w, h, &format!("{sampling} -quality 85")) else { return };
+                assert_turned_bands_exact(&format!("{w}x{h} {sampling}"), &jpeg);
+                let restarts = with_restarts(&jpeg);
+                assert!(Restarts::parse(&restarts).is_some());
+                assert_turned_bands_exact(&format!("{w}x{h} {sampling} with restarts"), &restarts);
+            }
+        }
+    }
+
+    #[test]
+    fn large_rotated_files_are_turned_while_decoding() {
+        let as_stored = DecodeOptions { apply_orientation: false, ..Default::default() };
+        for sampling in SAMPLINGS {
+            let Some(plain) = magick(1307, 1003, &format!("{sampling} -quality 85")) else { return };
+            let upright = decode(&plain, &as_stored, 1).unwrap().image;
+            for (restarts, jpeg) in [(true, with_restarts(&plain)), (false, plain)] {
+                for exif in 1..=8 {
+                    let o = Orientation::from_exif(exif.into());
+                    let jpeg = with_orientation(&jpeg, exif);
+                    let (w, h, want) = pixels::orient(upright.pixels.clone(), 1307, 1003, o).unwrap();
+                    for threads in [1, 2, 3, 4, 8, 16] {
+                        let name = format!("{sampling} restarts {restarts} exif {exif} x{threads}");
+                        let before = TURNED_IN_BANDS.get();
+                        let out = decode(&jpeg, &DecodeOptions::default(), threads).unwrap();
+                        let expected = exif > 1 && threads >= if restarts { 2 } else { MIN_TURNED_THREADS };
+                        assert_eq!(TURNED_IN_BANDS.get() - before, usize::from(expected), "{name}");
+                        assert_eq!((out.orientation, out.image.size()), (o, (w, h)), "{name}");
+                        assert!(out.image.pixels == want, "{name}");
+                    }
+                    let before = TURNED_IN_BANDS.get();
+                    let out = decode(&jpeg, &as_stored, 4).unwrap();
+                    assert!(out.image == upright && out.orientation == o && TURNED_IN_BANDS.get() == before);
+                }
+            }
+        }
+    }
+
     #[test]
     fn large_files_decode_the_same_on_any_number_of_threads() {
         let Some(plain) = magick(1307, 1003, "-sampling-factor 2x2 -quality 88") else { return };
-        let exif = b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
-        let turned = [&plain[..2], &exif[..], &plain[2..]].concat();
+        let turned = with_orientation(&plain, 6);
         let sizes = [None, Some(700), Some(150)];
         for (jpeg, max_dimension) in [&plain, &turned].into_iter().flat_map(|j| sizes.map(|s| (j, s))) {
             let opts = DecodeOptions { max_dimension, ..Default::default() };
@@ -739,6 +934,7 @@ mod tests {
             let bytes = std::fs::read(&path).unwrap();
             if bytes.starts_with(&[0xff, 0xd8]) && RowIndex::build(&bytes, 1).is_some() {
                 assert_bands_exact(&path.display().to_string(), &bytes);
+                assert_turned_bands_exact(&path.display().to_string(), &bytes);
             }
         }
     }

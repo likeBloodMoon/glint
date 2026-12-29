@@ -697,6 +697,8 @@ pub enum Command {
     MoveTo,
     /// Convert, resize or rename the selected pictures in one go.
     BatchConvert,
+    /// Hand the picture to the Windows print window.
+    Print,
     /// Give the picture 0 to 5 stars (kept in an XMP sidecar file next to it).
     SetRating(u8),
     /// Move the picture into a `_Rejected` subfolder.
@@ -765,6 +767,7 @@ impl Command {
             CopyTo,
             MoveTo,
             BatchConvert,
+            Print,
             Reject,
             SetRating(0),
             SetRating(1),
@@ -839,6 +842,7 @@ impl Command {
             CopyTo => "copy_to",
             MoveTo => "move_to",
             BatchConvert => "batch",
+            Print => "print",
             Reject => "reject",
             ToggleCompare => "compare",
             SetRating(0) => "rate_0",
@@ -905,8 +909,8 @@ impl Command {
             TogglePixelGrid => "Pixel grid",
             ToggleSlideshow => "Slideshow",
             ToggleAnimation => "Play / pause animation",
-            NextFrame => "Next frame",
-            PrevFrame => "Previous frame",
+            NextFrame => "Next frame or page",
+            PrevFrame => "Previous frame or page",
             Delete => "Delete (Recycle Bin)",
             Rename => "Rename…",
             Save => "Save",
@@ -920,6 +924,7 @@ impl Command {
             CopyTo => "Copy to folder…",
             MoveTo => "Move to folder…",
             BatchConvert => "Convert or resize…",
+            Print => "Print…",
             Reject => "Reject (move to _Rejected)",
             ToggleCompare => "Compare side by side",
             SetRating(0) => "Rating: none",
@@ -958,14 +963,14 @@ impl Command {
     pub fn group(&self) -> &'static str {
         use Command::*;
         match self {
-            OpenFileDialog | OpenPath(_) | Reload | Save | SaveAs | CopyTo | MoveTo | BatchConvert | Delete | Rename | ShowInExplorer
+            OpenFileDialog | OpenPath(_) | Reload | Save | SaveAs | CopyTo | MoveTo | BatchConvert | Print | Delete | Rename | ShowInExplorer
             | OpenWith | SetWallpaper => "File",
             Next | Prev | First | Last | GoTo(_) | ToggleSlideshow | SetSort(_) | ToggleSortOrder | SetRating(_) | Reject => "Browse",
             ZoomIn | ZoomOut | ZoomFit | ZoomFill | ZoomActual | ToggleFullscreen | ToggleFilmstrip | ToggleInfo
             | TogglePixelGrid | ToggleGallery | ToggleZoomLock | ToggleCompare | SetTheme(_) | SetBackground(_) => "View",
             RotateCw | RotateCcw | FlipH | FlipV | ToggleCrop | Resize | Undo | Redo | ToggleAdjust | CopyImage | CopyPath
             | Paste => "Image",
-            ToggleAnimation | NextFrame | PrevFrame => "Animation",
+            ToggleAnimation | NextFrame | PrevFrame => "Animation and pages",
             OpenSettings | ShowShortcuts | ShowAbout | CommandPalette | Quit => "App",
         }
     }

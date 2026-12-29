@@ -403,3 +403,14 @@ fn adobe_rgb_claimed_only_in_exif_is_honoured() {
         let _ = color::Profile::from_exif(&exif[..cut]);
     }
 }
+
+/// A 2x2 grey picture with alpha, as an uncompressed TIFF: a layout the general TIFF reader turns down.
+const GREY_ALPHA_TIFF: &[u8] = &[73, 73, 42, 0, 8, 0, 0, 0, 11, 0, 0, 1, 4, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 1, 4, 0, 1, 0, 0, 0, 2, 0, 0, 0, 2, 1, 3, 0, 2, 0, 0, 0, 8, 0, 8, 0, 3, 1, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0, 6, 1, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0, 17, 1, 4, 0, 1, 0, 0, 0, 146, 0, 0, 0, 21, 1, 3, 0, 1, 0, 0, 0, 2, 0, 0, 0, 22, 1, 4, 0, 1, 0, 0, 0, 2, 0, 0, 0, 23, 1, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0, 28, 1, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0, 82, 1, 3, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 255, 100, 128, 200, 0, 255, 255];
+
+#[test]
+fn tiff_layouts_the_general_reader_refuses_still_open() {
+    let decoded = decode_bytes(GREY_ALPHA_TIFF, &DecodeOptions::default()).unwrap();
+    assert_eq!(decoded.format, ImageFormat::Tiff);
+    assert_eq!(decoded.original_size, (2, 2));
+    assert_eq!(decoded.image.pixels, [0, 0, 0, 255, 100, 100, 100, 128, 200, 200, 200, 0, 255, 255, 255, 255]);
+}

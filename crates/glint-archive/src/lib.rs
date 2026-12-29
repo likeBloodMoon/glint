@@ -1,6 +1,7 @@
-//! Unpacks the pictures of a .zip or .cbz archive into a folder the viewer can browse like any other.
+//! Unpacks the pictures of a .zip, .cbz, .7z or .cb7 archive into a folder the viewer can browse like any other.
 
 mod name;
+mod sevenz;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -9,7 +10,7 @@ pub use store::{prune, unpack_dir};
 
 use glint_core::{GlintError, Result};
 use std::fs::{self, File};
-use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zip::read::ZipFile;
@@ -41,14 +42,20 @@ struct Limits {
 
 const LIMITS: Limits = Limits { pictures: 20_000, picture_bytes: 512 << 20, total_bytes: 16 << 30 };
 
-/// True for .zip and .cbz (case-insensitive extension). The content is checked when it is opened.
+/// True for .zip, .cbz, .7z and .cb7 (case-insensitive extension). The content decides how it is opened.
 pub fn is_archive(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("cbz"))
+    has_extension(path, &["zip", "cbz", "7z", "cb7"])
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 /// Unpack every picture of `archive` into [`unpack_dir`], or reuse that folder if it is already complete.
 ///
 /// `first` is called once, as soon as the first page is on disk (also when the folder is reused).
+/// In a 7z archive that is before all other pages, or, if it shares a solid block with others, after only
+/// those that precede it in that block; `progress` may then be called before `first`.
 /// `progress(done, total)` is called after each picture; returning false cancels and removes the folder.
 /// Blocks while another thread or process is unpacking the same archive.
 pub fn unpack(
@@ -83,26 +90,51 @@ fn unpack_within(
         _ => {}
     }
 
-    let mut zip = open(archive)?;
-    let mut pages = list_pages(&zip);
+    let mut opened = open(archive)?;
+    let mut pages = opened.pages();
     if pages.is_empty() {
         return Err(GlintError::unsupported("There are no pictures in this archive"));
     }
+    pages.sort_by(|a, b| name::reading_order(&a.parts, &b.parts));
     let excess = pages.len().saturating_sub(limits.pictures);
     pages.truncate(limits.pictures);
 
     fs::create_dir(&dir)?;
-    let result = unpack_pages(limits, &mut zip, &pages, excess, &dir, first, progress);
+    let mut writer = PageWriter::new(limits, &dir, &pages, first, progress);
+    let result = match &mut opened {
+        Opened::Zip(zip) => unpack_zip(zip, &mut writer),
+        Opened::SevenZ(archive) => archive.unpack(&mut writer),
+    };
+    let result = result.and_then(|()| writer.finish(excess));
     if result.is_err() {
         let _ = fs::remove_dir_all(&dir);
     }
     result
 }
 
-fn open(archive: &Path) -> Result<Zip> {
-    let file = BufReader::with_capacity(READ_BUFFER, File::open(archive)?);
-    ZipArchive::new(file).map_err(|e| match e {
+enum Opened {
+    Zip(Zip),
+    SevenZ(Box<sevenz::SevenZ>),
+}
+
+impl Opened {
+    /// The pictures, in archive order.
+    fn pages(&self) -> Vec<Page> {
+        match self {
+            Self::Zip(zip) => list_pages(zip),
+            Self::SevenZ(archive) => archive.pages(),
+        }
+    }
+}
+
+fn open(archive: &Path) -> Result<Opened> {
+    let mut file = BufReader::with_capacity(READ_BUFFER, File::open(archive)?);
+    if file.fill_buf()?.starts_with(sevenz::SIGNATURE) {
+        return Ok(Opened::SevenZ(Box::new(sevenz::SevenZ::open(file)?)));
+    }
+    ZipArchive::new(file).map(Opened::Zip).map_err(|e| match e {
         ZipError::Io(e) if e.raw_os_error().is_some() => e.into(),
+        _ if has_extension(archive, &["7z", "cb7"]) => GlintError::decode(sevenz::DAMAGED),
         _ => GlintError::decode("This archive is damaged or not a zip file"),
     })
 }
@@ -113,69 +145,39 @@ struct Page {
     parts: Vec<String>,
 }
 
+impl Page {
+    fn new(index: usize, path: &str) -> Option<Self> {
+        let parts = name::split(path);
+        name::is_picture(&parts).then_some(Self { index, parts })
+    }
+}
+
 fn list_pages(zip: &Zip) -> Vec<Page> {
-    let mut pages: Vec<Page> = (0..zip.len())
+    (0..zip.len())
         .filter_map(|index| {
             let entry = zip.by_index_data(index).ok()?;
             if !entry.is_file() {
                 return None;
             }
-            let parts = name::split(&entry.name().ok()?);
-            name::is_picture(&parts).then_some(Page { index, parts })
+            Page::new(index, &entry.name().ok()?)
         })
-        .collect();
-    pages.sort_by(|a, b| name::reading_order(&a.parts, &b.parts));
-    pages
+        .collect()
 }
 
-fn unpack_pages(
-    limits: &Limits,
-    zip: &mut Zip,
-    pages: &[Page],
-    excess: usize,
-    dir: &Path,
-    first: &mut dyn FnMut(&Path),
-    progress: &mut dyn FnMut(usize, usize) -> bool,
-) -> Result<Unpacked> {
-    let mut unpacked = Unpacked { dir: dir.to_path_buf(), files: Vec::with_capacity(pages.len()), skipped: excess };
-    let mut writer = PageWriter { limits, budget: limits.total_bytes, buffer: vec![0; COPY_BUFFER] };
-    let names = name::Names::new(dir, pages.len());
-    let mut read_error = None;
-
-    for (i, page) in pages.iter().enumerate() {
-        let path = dir.join(names.page(i + 1, &page.parts));
-        match writer.write(zip, page.index, &dir.join(names.partial(i + 1)), &path)? {
-            Outcome::Written => {
-                if unpacked.files.is_empty() {
-                    first(&path);
-                }
-                unpacked.files.push(path);
-            }
-            Outcome::Skipped => unpacked.skipped += 1,
-            Outcome::Unreadable(e) => {
-                unpacked.skipped += 1;
-                read_error = Some(e);
-            }
-        }
-        if !progress(i + 1, pages.len()) {
-            return Err(GlintError::other("cancelled"));
+fn unpack_zip(zip: &mut Zip, writer: &mut PageWriter<'_>) -> Result<()> {
+    for (i, page) in writer.pages.iter().enumerate() {
+        match zip.by_index(page.index) {
+            Ok(entry) if entry.encrypted() => writer.skip(i)?,
+            Ok(mut entry) => writer.write(i, entry.size(), modified(&entry), &mut entry)?,
+            Err(ZipError::Io(e)) => writer.settle(i, Outcome::from_read_error(e))?,
+            Err(_) => writer.skip(i)?,
         }
     }
-
-    match read_error {
-        Some(e) if unpacked.files.is_empty() => return Err(e.into()),
-        _ if unpacked.files.is_empty() => {
-            return Err(GlintError::unsupported("The pictures in this archive are encrypted or damaged"));
-        }
-        // The drive may work again next time, so the folder is not marked complete.
-        Some(_) => {}
-        None => store::save(&unpacked)?,
-    }
-    Ok(unpacked)
+    Ok(())
 }
 
 enum Outcome {
-    Written,
+    Written(PathBuf),
     Skipped,
     /// The archive itself could not be read, for example because its drive was unplugged.
     Unreadable(io::Error),
@@ -191,58 +193,172 @@ impl Outcome {
     }
 }
 
+/// Puts the pages on disk, in whatever order the archive yields them.
 struct PageWriter<'a> {
     limits: &'a Limits,
-    /// Bytes this archive may still write. Pictures that turn out damaged count too.
+    dir: &'a Path,
+    /// In reading order. The methods take positions in this list.
+    pages: &'a [Page],
+    names: name::Names,
+    /// Bytes that may still be unpacked. Damaged pictures and data that is only read past count too.
     budget: u64,
     buffer: Vec<u8>,
+    /// What became of each page, `None` until it was its turn.
+    outcomes: Vec<Option<Outcome>>,
+    settled: usize,
+    announced: bool,
+    first: &'a mut dyn FnMut(&Path),
+    progress: &'a mut dyn FnMut(usize, usize) -> bool,
+    /// Set while `first` or `progress` runs.
+    in_callback: bool,
 }
 
-impl PageWriter<'_> {
-    /// Errors are failures to write; anything wrong with the entry is an `Outcome`.
-    fn write(&mut self, zip: &mut Zip, index: usize, partial: &Path, path: &Path) -> Result<Outcome> {
-        let mut entry = match zip.by_index(index) {
-            Ok(entry) => entry,
-            Err(ZipError::Io(e)) => return Ok(Outcome::from_read_error(e)),
-            Err(_) => return Ok(Outcome::Skipped),
-        };
-        if entry.encrypted() || entry.size() > self.limits.picture_bytes.min(self.budget) {
-            return Ok(Outcome::Skipped);
+impl<'a> PageWriter<'a> {
+    fn new(
+        limits: &'a Limits,
+        dir: &'a Path,
+        pages: &'a [Page],
+        first: &'a mut dyn FnMut(&Path),
+        progress: &'a mut dyn FnMut(usize, usize) -> bool,
+    ) -> Self {
+        Self {
+            limits,
+            dir,
+            pages,
+            names: name::Names::new(dir, pages.len()),
+            budget: limits.total_bytes,
+            buffer: vec![0; COPY_BUFFER],
+            outcomes: pages.iter().map(|_| None).collect(),
+            settled: 0,
+            announced: false,
+            first,
+            progress,
+            in_callback: false,
         }
-
-        let mut file = File::create(partial)?;
-        let outcome = self.copy(&mut entry, &mut file)?;
-        if let Outcome::Written = outcome {
-            if let Some(time) = modified(&entry) {
-                let _ = file.set_modified(time);
-            }
-            drop(file);
-            fs::rename(partial, path)?;
-        } else {
-            drop(file);
-            fs::remove_file(partial)?;
-        }
-        Ok(outcome)
     }
 
-    fn copy(&mut self, entry: &mut ZipFile<'_, BufReader<File>>, file: &mut File) -> io::Result<Outcome> {
-        let size = entry.size();
+    fn fits(&self, size: u64) -> bool {
+        size <= self.limits.picture_bytes.min(self.budget)
+    }
+
+    fn is_settled(&self, page: usize) -> bool {
+        self.outcomes.get(page).is_some_and(Option::is_some)
+    }
+
+    fn partial(&self, page: usize) -> PathBuf {
+        self.dir.join(self.names.partial(page + 1))
+    }
+
+    /// Errors are failures to write and cancellation; anything wrong with the entry skips the page.
+    fn write(
+        &mut self,
+        page: usize,
+        size: u64,
+        modified: Option<SystemTime>,
+        entry: &mut dyn Read,
+    ) -> Result<()> {
+        if !self.fits(size) {
+            return self.skip(page);
+        }
+        let partial = self.partial(page);
+        let mut file = File::create(&partial)?;
+        let failure = self.copy(entry, size, &mut file)?;
+        if failure.is_none() {
+            if let Some(time) = modified {
+                let _ = file.set_modified(time);
+            }
+        }
+        drop(file);
+        let outcome = match failure {
+            Some(outcome) => {
+                fs::remove_file(&partial)?;
+                outcome
+            }
+            None => {
+                let path = self.dir.join(self.names.page(page + 1, &self.pages[page].parts));
+                fs::rename(&partial, &path)?;
+                Outcome::Written(path)
+            }
+        };
+        self.settle(page, outcome)
+    }
+
+    /// Copies exactly `size` bytes; returns what went wrong with the entry, if anything.
+    fn copy(&mut self, entry: &mut dyn Read, size: u64, file: &mut File) -> io::Result<Option<Outcome>> {
         let mut copied = 0;
         loop {
             let n = match entry.read(&mut self.buffer) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Ok(Outcome::from_read_error(e)),
+                Err(e) => return Ok(Some(Outcome::from_read_error(e))),
             };
             copied += n as u64;
             self.budget = self.budget.saturating_sub(n as u64);
             if copied > size {
-                return Ok(Outcome::Skipped);
+                return Ok(Some(Outcome::Skipped));
             }
             file.write_all(&self.buffer[..n])?;
         }
-        Ok(if copied == size { Outcome::Written } else { Outcome::Skipped })
+        Ok((copied != size).then_some(Outcome::Skipped))
+    }
+
+    fn skip(&mut self, page: usize) -> Result<()> {
+        self.settle(page, Outcome::Skipped)
+    }
+
+    fn settle(&mut self, page: usize, outcome: Outcome) -> Result<()> {
+        self.outcomes[page] = Some(outcome);
+        self.settled += 1;
+        self.in_callback = true;
+        self.announce();
+        let go_on = (self.progress)(self.settled, self.pages.len());
+        self.in_callback = false;
+        if go_on {
+            Ok(())
+        } else {
+            Err(GlintError::other("cancelled"))
+        }
+    }
+
+    /// Calls `first` once it is certain which page that is: every page before it was skipped.
+    fn announce(&mut self) {
+        if self.announced {
+            return;
+        }
+        let unusable = |o: &&Option<Outcome>| matches!(o, Some(Outcome::Skipped | Outcome::Unreadable(_)));
+        if let Some(Some(Outcome::Written(path))) = self.outcomes.iter().find(|o| !unusable(o)) {
+            self.announced = true;
+            (self.first)(path);
+        }
+    }
+
+    fn finish(self, excess: usize) -> Result<Unpacked> {
+        let files = Vec::with_capacity(self.pages.len());
+        let mut unpacked = Unpacked { dir: self.dir.to_path_buf(), files, skipped: excess };
+        let mut read_error = None;
+        for outcome in self.outcomes {
+            match outcome {
+                Some(Outcome::Written(path)) => {
+                    unpacked.files.push(path);
+                    continue;
+                }
+                Some(Outcome::Unreadable(e)) => read_error = Some(e),
+                Some(Outcome::Skipped) | None => {}
+            }
+            unpacked.skipped += 1;
+        }
+
+        match read_error {
+            Some(e) if unpacked.files.is_empty() => return Err(e.into()),
+            _ if unpacked.files.is_empty() => {
+                return Err(GlintError::unsupported("The pictures in this archive are encrypted or damaged"));
+            }
+            // The drive may work again next time, so the folder is not marked complete.
+            Some(_) => {}
+            None => store::save(&unpacked)?,
+        }
+        Ok(unpacked)
     }
 }
 

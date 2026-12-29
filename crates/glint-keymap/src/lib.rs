@@ -105,6 +105,7 @@ fn default_chords(command: &Command) -> &'static [&'static str] {
         CopyTo => &["F8"],
         MoveTo => &["F7"],
         BatchConvert => &["Ctrl+Shift+E"],
+        Print => &["Ctrl+P"],
         Reject => &["X"],
         ToggleCompare => &["K"],
         SetRating(0) => &["Alt+0"],
@@ -125,7 +126,7 @@ fn default_chords(command: &Command) -> &'static [&'static str] {
         ShowInExplorer => &["Ctrl+E"],
         OpenSettings => &["Ctrl+Comma"],
         ShowShortcuts => &["F1"],
-        CommandPalette => &["Ctrl+K", "Ctrl+P"],
+        CommandPalette => &["Ctrl+K", "Ctrl+Shift+P"],
         Quit => &["Ctrl+Q", "Ctrl+W"],
         _ => &[],
     }

@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 glint-core.workspace = true
 glint-folder = { path = "../glint-folder" }
-# Not used directly: picks the pure-Rust inflate for `zip`, which leaves the choice of backend open.
+# For its CRC, and because this picks the pure-Rust inflate for `zip`, which leaves the choice of
+# backend open.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["ppmd", "bzip2"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
