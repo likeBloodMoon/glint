@@ -254,6 +254,8 @@ fn damaged_zips_do_no_harm() {
     for i in 0..3000 {
         let mut bytes = good.clone();
         random.corrupt(&mut bytes);
+        // Some file systems flush a file that is overwritten in place, which is slow.
+        let _ = fs::remove_file(tmp.0.join("bad.zip"));
         let zip = tmp.write("bad.zip", &bytes);
         is_export_zip(&zip);
         let _ = plan_import(std::slice::from_ref(&zip));

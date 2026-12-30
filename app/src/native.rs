@@ -87,6 +87,21 @@ pub fn on_screen(x: f32, y: f32, _width: f32) -> bool {
     x > -16.0 && y > -16.0
 }
 
+/// The long side of the main screen in pixels: sizes the first decode before there is a window.
+#[cfg(windows)]
+pub fn screen_long_side() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: GetSystemMetrics takes an index and returns a number.
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    u32::try_from(w.max(h)).ok().filter(|&side| side > 0)
+}
+
+/// Off Windows the screen is not asked; `GLINT_TEST_SCREEN` stands in for it in tests.
+#[cfg(not(windows))]
+pub fn screen_long_side() -> Option<u32> {
+    std::env::var("GLINT_TEST_SCREEN").ok()?.parse().ok().filter(|&side| side > 0)
+}
+
 /// Milliseconds since this process was created (not since `main` began: loading the exe counts too).
 #[cfg(windows)]
 pub fn since_launch_ms() -> f32 {

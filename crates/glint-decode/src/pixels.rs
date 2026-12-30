@@ -188,9 +188,85 @@ pub(crate) fn expand_rgb_in_place(buf: &mut [u8], width: usize) {
     }
 }
 
-/// Splits the buffer of an oriented `w`x`h` RGBA8 picture among bands of its source rows, given by their
+/// Averages blocks of `k`x`k` RGBA8 pixels, fed row by row, into pixels of `N` bytes: RGB with or without an
+/// opaque alpha. Blocks cut off by the edge of the picture average what there is of them.
+pub(crate) struct Shrinker<const N: usize> {
+    k: usize,
+    width: usize,
+    /// Column sums of the rows added since the last [`finish`](Self::finish).
+    sums: Vec<u16>,
+    rows: usize,
+}
+
+impl<const N: usize> Shrinker<N> {
+    /// `k` is 2 or 4.
+    pub(crate) fn new(k: usize, width: usize) -> Self {
+        Self { k, width, sums: vec![0; width * 4], rows: 0 }
+    }
+
+    /// Adds a row; returns whether that completes a row of blocks.
+    pub(crate) fn add(&mut self, row: &[u8]) -> bool {
+        if self.rows == 0 {
+            for (s, &p) in self.sums.iter_mut().zip(row) {
+                *s = u16::from(p);
+            }
+        } else {
+            for (s, &p) in self.sums.iter_mut().zip(row) {
+                *s += u16::from(p);
+            }
+        }
+        self.rows += 1;
+        self.rows == self.k
+    }
+
+    /// Writes the averages of the rows added so far and starts over.
+    pub(crate) fn finish(&mut self, out: &mut [u8]) {
+        let whole = self.width / self.k;
+        let (out, edge) = out.split_at_mut(whole * N);
+        let (sums, edge_sums) = self.sums.split_at(whole * self.k * 4);
+        match self.k {
+            2 if self.rows == 2 => average::<2, N>(sums, 4, out),
+            4 if self.rows == 4 => average::<4, N>(sums, 16, out),
+            k => average_blocks::<N>(sums, k, self.rows, out),
+        }
+        average_blocks::<N>(edge_sums, self.width % self.k, self.rows, edge);
+        self.rows = 0;
+    }
+}
+
+/// Averages blocks of `K` columns whose sums cover `count` pixels each, a power of two.
+fn average<const K: usize, const N: usize>(sums: &[u16], count: u16, out: &mut [u8]) {
+    let shift = count.trailing_zeros();
+    for (d, block) in out.chunks_exact_mut(N).zip(sums.chunks_exact(K * 4)) {
+        let mut total = [count / 2; 4];
+        for column in block.chunks_exact(4) {
+            for (t, &s) in total.iter_mut().zip(column) {
+                *t += s;
+            }
+        }
+        for (d, t) in d.iter_mut().zip(total) {
+            *d = (t >> shift) as u8;
+        }
+    }
+}
+
+/// [`average`] for blocks of any size.
+fn average_blocks<const N: usize>(sums: &[u16], columns: usize, rows: usize, out: &mut [u8]) {
+    if columns == 0 || rows == 0 {
+        return;
+    }
+    let count = (columns * rows) as u32;
+    for (d, block) in out.chunks_exact_mut(N).zip(sums.chunks_exact(columns * 4)) {
+        for (c, d) in d.iter_mut().enumerate() {
+            let total: u32 = block.iter().skip(c).step_by(4).map(|&s| u32::from(s)).sum();
+            *d = ((total + count / 2) / count) as u8;
+        }
+    }
+}
+
+/// Splits the buffer of an oriented `w`x`h` picture of `N` bytes a pixel among bands of its source rows, given by their
 /// ascending `bounds` from 0 to `h`. Each band gets its part of every output row it reaches, top to bottom.
-pub(crate) fn split_oriented<'a>(
+pub(crate) fn split_oriented<'a, const N: usize>(
     dst: &'a mut [u8],
     (w, h): (usize, usize),
     bounds: &[usize],
@@ -203,16 +279,16 @@ pub(crate) fn split_oriented<'a>(
     let mut bands: Vec<Vec<&mut [u8]>> = Vec::with_capacity(count);
     if orientation.swaps_axes() {
         bands.resize_with(count, || Vec::with_capacity(w));
-        for mut row in dst.chunks_exact_mut(h * 4) {
+        for mut row in dst.chunks_exact_mut(h * N) {
             for band in (0..count).map(order) {
-                let (part, rest) = row.split_at_mut(sizes[band] * 4);
+                let (part, rest) = row.split_at_mut(sizes[band] * N);
                 bands[band].push(part);
                 row = rest;
             }
         }
     } else {
         bands.extend(sizes.iter().map(|&rows| Vec::with_capacity(rows)));
-        let mut rows = dst.chunks_exact_mut(w * 4);
+        let mut rows = dst.chunks_exact_mut(w * N);
         for band in (0..count).map(order) {
             bands[band].extend(rows.by_ref().take(sizes[band]));
         }
@@ -231,24 +307,24 @@ fn mirrors(orientation: Orientation) -> (bool, bool) {
 
 /// Writes the source rows from `y0` on to where `orientation` puts them. `out` is a band of `h` source rows
 /// from [`split_oriented`], and `y0` counts from its first one.
-pub(crate) fn orient_rows(
+pub(crate) fn orient_rows<const N: usize>(
     rows: &[u8],
     y0: usize,
     (w, h): (usize, usize),
     orientation: Orientation,
     out: &mut [&mut [u8]],
 ) {
-    let stride = w * 4;
+    let stride = w * N;
     let count = rows.len() / stride;
     let (mirror_x, mirror_y) = mirrors(orientation);
     if orientation.swaps_axes() {
         let left = if mirror_y { h - y0 - count } else { y0 };
         for (x, row) in out.iter_mut().enumerate() {
             let sx = if mirror_x { w - 1 - x } else { x };
-            for (i, d) in row[left * 4..][..count * 4].chunks_exact_mut(4).enumerate() {
+            for (i, d) in row[left * N..][..count * N].chunks_exact_mut(N).enumerate() {
                 let y = if mirror_y { count - 1 - i } else { i };
-                let s = y * stride + sx * 4;
-                d.copy_from_slice(&rows[s..s + 4]);
+                let s = y * stride + sx * N;
+                d.copy_from_slice(&rows[s..s + N]);
             }
         }
         return;
@@ -257,7 +333,7 @@ pub(crate) fn orient_rows(
         let y = y0 + i;
         let out = &mut *out[if mirror_y { h - 1 - y } else { y }];
         if mirror_x {
-            for (d, s) in out.chunks_exact_mut(4).zip(row.chunks_exact(4).rev()) {
+            for (d, s) in out.chunks_exact_mut(N).zip(row.chunks_exact(N).rev()) {
                 d.copy_from_slice(s);
             }
         } else {
@@ -344,11 +420,11 @@ mod tests {
             let o = Orientation::from_exif(exif);
             for bounds in [&[0, 23][..], &[0, 1, 9, 23], &[0, 12, 22, 23]] {
                 let mut dst = vec![0; src.len()];
-                let bands = split_oriented(&mut dst, size, bounds, o);
+                let bands = split_oriented::<4>(&mut dst, size, bounds, o);
                 for (mut band, b) in bands.into_iter().zip(bounds.windows(2)) {
                     let rows = &src[b[0] * size.0 * 4..b[1] * size.0 * 4];
                     for (i, stripe) in rows.chunks(size.0 * 4 * 5).enumerate() {
-                        orient_rows(stripe, i * 5, (size.0, b[1] - b[0]), o, &mut band);
+                        orient_rows::<4>(stripe, i * 5, (size.0, b[1] - b[0]), o, &mut band);
                     }
                 }
                 assert!(dst == orient(src.clone(), w, h, o).unwrap().2, "exif {exif} {bounds:?}");

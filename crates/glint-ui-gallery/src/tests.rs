@@ -580,3 +580,17 @@ fn show_draws_the_same_as_unmarked_cells() {
     assert_eq!(out, unmarked.out);
     assert!(output.shapes.into_iter().map(|s| s.shape).eq(unmarked.shapes));
 }
+
+#[test]
+fn the_focus_stays_put_when_a_file_before_the_open_picture_leaves() {
+    // The last picture is the one open in the viewer; the user rejects the second one in the grid.
+    let mut g = gallery(10);
+    g.sync(grid(10), 9);
+    g.click(1, false, false);
+    g.retain(9, &|i| match i {
+        1 => None,
+        i => Some(i - usize::from(i > 1)),
+    });
+    assert_eq!(g.sync(grid(9), 8), false, "the open picture only moved along with the list");
+    assert_eq!((g.focus, g.targets()), (1, vec![1]), "the next key acts on the picture that followed");
+}

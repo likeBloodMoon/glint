@@ -1,5 +1,5 @@
 use crate::cancelled;
-use crate::details::read_details;
+use crate::details::{read_details, Details};
 use crate::matcher::match_sidecars;
 use crate::names::{is_video, json_body};
 use crate::work::parallel;
@@ -33,6 +33,17 @@ pub struct Photo {
     pub modified: Option<SystemTime>,
     /// Folders (album names) this photo appears in, year folders first, each once.
     pub albums: Vec<String>,
+    /// People Google tagged in the photo.
+    pub people: Vec<String>,
+    pub favorite: bool,
+    /// The description the user typed in Google Photos; `None` when empty.
+    pub description: Option<String>,
+    /// Files with this photo's name, size and date in other folders of the export (its album copies), which
+    /// are not listed. They are told apart from the photo by name only: compare them with [`crate::same_file`]
+    /// before treating one as the photo.
+    pub copies: Vec<PathBuf>,
+    /// The unedited originals this edited photo stands in for; they are not listed either.
+    pub originals: Vec<PathBuf>,
 }
 
 /// A whole export, ready to browse.
@@ -44,11 +55,16 @@ pub struct Library {
     pub photos: Vec<Photo>,
     /// Album folder names with their photo counts, year folders first then by name.
     pub albums: Vec<(String, usize)>,
+    /// Every person tagged anywhere, with their photo counts, most photos first then by name.
+    pub people: Vec<(String, usize)>,
     /// Different videos.
     pub videos: usize,
     /// Copies left out because the same photo was already listed.
     pub duplicates: usize,
 }
+
+/// The folder Glint moves rejected pictures into, beside where they were.
+const REJECTED: &str = "_Rejected";
 
 struct Dir {
     path: PathBuf,
@@ -74,9 +90,7 @@ struct Listing {
 struct Sidecar {
     name: String,
     path: PathBuf,
-    title: Option<String>,
-    taken: Option<SystemTime>,
-    trashed: bool,
+    details: Details,
 }
 
 /// One album, put together from all parts of the export.
@@ -89,7 +103,7 @@ struct Album {
 /// Reads the whole export. `progress` gets the number of files seen so far; returning false cancels.
 ///
 /// The same name, size and date in two folders is one photo; a copy whose date is unknown counts as the same
-/// too. Originals are left out where their edited copy exists, and so is everything in the trash.
+/// too, and what is known about the copies is put together. Originals are left out where their edited copy exists, and so is everything in the trash.
 pub fn scan(roots: &[PathBuf], progress: &mut dyn FnMut(usize) -> bool) -> Result<Library> {
     let mut seen = 0;
     let mut tick = |files| {
@@ -109,18 +123,18 @@ pub fn scan(roots: &[PathBuf], progress: &mut dyn FnMut(usize) -> bool) -> Resul
         if !tick(0) {
             return Err(cancelled());
         }
-        for (file, taken) in album.shown() {
+        for (file, details, originals) in album.shown() {
             let unique = if is_video(&file.path) { &mut videos } else { &mut photos };
-            unique.add(file, taken, name);
+            unique.add(file, details, originals, name);
         }
     }
 
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for album in photos.list.iter().flat_map(|p| &p.albums) {
-        *counts.entry(album).or_default() += 1;
-    }
+    let counts = count_names(photos.list.iter().map(|p| &p.albums));
     let count = |(_, name, _): &(bool, &String, &Album)| Some((name.to_string(), *counts.get(name.as_str())?));
     library.albums = order.iter().filter_map(count).collect();
+    let people = count_names(photos.list.iter().map(|p| &p.people));
+    library.people = people.into_iter().map(|(name, count)| (name.to_owned(), count)).collect();
+    library.people.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     library.videos = videos.list.len();
     library.duplicates = photos.duplicates;
     library.photos = photos.list;
@@ -129,6 +143,15 @@ pub fn scan(roots: &[PathBuf], progress: &mut dyn FnMut(usize) -> bool) -> Resul
         (time.is_none(), time, p.path.file_name().map(ToOwned::to_owned), p.path.clone())
     });
     Ok(library)
+}
+
+/// In how many of the lists each name is. A list holds a name only once.
+fn count_names<'a>(lists: impl Iterator<Item = &'a Vec<String>>) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::new();
+    for name in lists.flatten() {
+        *counts.entry(name.as_str()).or_default() += 1;
+    }
+    counts
 }
 
 fn read_albums(roots: &[PathBuf], tick: &mut dyn FnMut(usize) -> bool) -> Result<BTreeMap<String, Album>> {
@@ -161,8 +184,8 @@ fn read_albums(roots: &[PathBuf], tick: &mut dyn FnMut(usize) -> bool) -> Result
     }, tick);
     let parsed = parsed.ok_or_else(cancelled)?.into_iter().flatten();
     for ((album, name, path), details) in json.into_iter().zip(parsed) {
-        if let (Some(album), Some(d)) = (albums.get_mut(&album), details) {
-            album.json.push(Sidecar { name, path, title: d.title, taken: d.taken, trashed: d.trashed });
+        if let (Some(album), Some(details)) = (albums.get_mut(&album), details) {
+            album.json.push(Sidecar { name, path, details });
         }
     }
     Ok(albums)
@@ -176,7 +199,8 @@ fn read_dir(dir: &Dir, report: &dyn Fn(usize)) -> Listing {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         if kind.is_dir() {
-            if dir.depth < MAX_DEPTH {
+            // Pictures the user rejected were moved there to be out of the way: they are not in the library.
+            if dir.depth < MAX_DEPTH && name != REJECTED {
                 let album = if dir.album.is_empty() { name } else { format!("{}/{name}", dir.album) };
                 listing.dirs.push(Dir { path, album, depth: dir.depth + 1 });
             }
@@ -196,8 +220,8 @@ fn read_dir(dir: &Dir, report: &dyn Fn(usize)) -> Listing {
 }
 
 impl Album {
-    /// The files to list with their dates, by name.
-    fn shown(&self) -> Vec<(&MediaFile, Option<SystemTime>)> {
+    /// The files to list with what their sidecars say, by name.
+    fn shown(&self) -> Vec<(&MediaFile, Option<&Details>, Vec<PathBuf>)> {
         let mut names: Vec<_> = self.media.iter().map(|m| m.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
@@ -207,7 +231,7 @@ impl Album {
         let copies = json.clone();
         json.dedup_by(|a, b| a.name == b.name);
         let json_names: Vec<_> = json.iter().map(|j| j.name.as_str()).collect();
-        let matches = match_sidecars(&names, &json_names, &mut |i| json.get(i)?.title.clone());
+        let matches = match_sidecars(&names, &json_names, &mut |i| json.get(i)?.details.title.clone());
         let replaced: HashSet<_> = matches.iter().filter_map(|m| m.edit_of).collect();
 
         let mut files: Vec<_> = self.media.iter().collect();
@@ -223,8 +247,12 @@ impl Album {
                 let same_name = copies[from..].iter().take_while(|c| c.name == first.name);
                 same_name.copied().find(|c| c.path.parent() == file.path.parent()).unwrap_or(first)
             });
-            if !sidecar.is_some_and(|s| s.trashed) {
-                shown.push((file, sidecar.and_then(|s| s.taken)));
+            let details = sidecar.map(|s| &s.details);
+            if !details.is_some_and(|d| d.trashed) {
+                // The original an edited photo replaces lies beside it under its own name.
+                let original = matches[position].edit_of.map(|at| names[at]);
+                let beside = |m: &&MediaFile| Some(m.name.as_str()) == original && m.path.parent() == file.path.parent();
+                shown.push((file, details, self.media.iter().filter(beside).map(|m| m.path.clone()).collect()));
             }
         }
         shown
@@ -239,28 +267,54 @@ struct Unique<'a> {
 }
 
 impl<'a> Unique<'a> {
-    fn add(&mut self, file: &'a MediaFile, taken: Option<SystemTime>, album: &str) {
+    fn add(&mut self, file: &'a MediaFile, details: Option<&Details>, originals: Vec<PathBuf>, album: &str) {
+        let taken = details.and_then(|d| d.taken);
         let known = self.known.entry((&file.name, file.size)).or_default();
         let list = &mut self.list;
         let same = |&&i: &&usize| list[i].taken == taken || list[i].taken.is_none() || taken.is_none();
         let exact = known.iter().find(|&&i| list[i].taken == taken);
-        if let Some(&i) = exact.or_else(|| known.iter().find(same)) {
+        let known_as = exact.or_else(|| known.iter().find(same)).copied();
+        let i = known_as.unwrap_or(list.len());
+        if let Some(known_as) = known_as {
             self.duplicates += 1;
-            let photo = &mut list[i];
-            photo.taken = photo.taken.or(taken);
-            if !album.is_empty() && !photo.albums.iter().any(|a| a == album) {
-                photo.albums.push(album.to_owned());
-            }
-            return;
+            list[known_as].copies.push(file.path.clone());
+        } else {
+            known.push(i);
+            list.push(Photo {
+                path: file.path.clone(),
+                size: file.size,
+                taken,
+                modified: file.modified,
+                albums: Vec::new(),
+                people: Vec::new(),
+                favorite: false,
+                description: None,
+                copies: Vec::new(),
+                originals: Vec::new(),
+            });
         }
-        known.push(list.len());
-        list.push(Photo {
-            path: file.path.clone(),
-            size: file.size,
-            taken,
-            modified: file.modified,
-            albums: if album.is_empty() { Vec::new() } else { vec![album.to_owned()] },
-        });
+
+        let photo = &mut list[i];
+        photo.originals.extend(originals);
+        if !album.is_empty() {
+            add_name(&mut photo.albums, album);
+        }
+        if let Some(details) = details {
+            photo.taken = photo.taken.or(taken);
+            photo.favorite |= details.favorite;
+            for person in &details.people {
+                add_name(&mut photo.people, person);
+            }
+            if photo.description.is_none() {
+                photo.description.clone_from(&details.description);
+            }
+        }
+    }
+}
+
+fn add_name(names: &mut Vec<String>, name: &str) {
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_owned());
     }
 }
 

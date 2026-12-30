@@ -10,10 +10,10 @@ use zune_core::bytestream::ZCursor;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -67,7 +67,7 @@ impl Drop for TempDir {
 }
 
 /// Encodes with ImageMagick, which can do more than the `image` crate. `None` where it is not installed.
-fn magick(w: usize, h: usize, args: &str) -> Option<Vec<u8>> {
+pub fn magick(w: usize, h: usize, args: &str) -> Option<Vec<u8>> {
     if cfg!(windows) {
         return None;
     }
@@ -80,7 +80,7 @@ fn magick(w: usize, h: usize, args: &str) -> Option<Vec<u8>> {
     Some(std::fs::read(output).unwrap())
 }
 
-fn decode(jpeg: &[u8], strict: bool) -> Option<Vec<u8>> {
+pub fn decode(jpeg: &[u8], strict: bool) -> Option<Vec<u8>> {
     let options = DecoderOptions::default().set_strict_mode(strict);
     JpegDecoder::new_with_options(ZCursor::new(jpeg), options).decode().ok()
 }

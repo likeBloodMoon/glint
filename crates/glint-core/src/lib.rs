@@ -596,6 +596,8 @@ pub struct Settings {
     pub thumb_size: u32,
     /// Width of a gallery cell in points.
     pub gallery_cell: f32,
+    /// The first-run question about becoming the default photo viewer has been asked.
+    pub offered_default: bool,
     pub remember_window: bool,
     pub window: Option<WindowState>,
     pub recent: Vec<PathBuf>,
@@ -631,6 +633,7 @@ impl Default for Settings {
             cache_mb: 512,
             thumb_size: 72,
             gallery_cell: 168.0,
+            offered_default: false,
             remember_window: true,
             window: None,
             recent: Vec::new(),
@@ -701,6 +704,10 @@ pub enum Command {
     BatchConvert,
     /// Hand the picture to the Windows print window.
     Print,
+    /// Put Glint in the Windows "Open with" list and open the Default apps page.
+    SetAsDefault,
+    /// Open the page with the latest version.
+    CheckUpdates,
     /// Give the picture 0 to 5 stars (kept in an XMP sidecar file next to it).
     SetRating(u8),
     /// Move the picture into a `_Rejected` subfolder.
@@ -771,6 +778,8 @@ impl Command {
             MoveTo,
             BatchConvert,
             Print,
+            SetAsDefault,
+            CheckUpdates,
             Reject,
             SetRating(0),
             SetRating(1),
@@ -847,6 +856,8 @@ impl Command {
             MoveTo => "move_to",
             BatchConvert => "batch",
             Print => "print",
+            SetAsDefault => "set_default",
+            CheckUpdates => "updates",
             Reject => "reject",
             ToggleCompare => "compare",
             SetRating(0) => "rate_0",
@@ -930,6 +941,8 @@ impl Command {
             MoveTo => "Move to folder…",
             BatchConvert => "Convert or resize…",
             Print => "Print…",
+            SetAsDefault => "Make Glint the default photo viewer…",
+            CheckUpdates => "Check for updates…",
             Reject => "Reject (move to _Rejected)",
             ToggleCompare => "Compare side by side",
             SetRating(0) => "Rating: none",
@@ -976,7 +989,7 @@ impl Command {
             RotateCw | RotateCcw | FlipH | FlipV | ToggleCrop | Resize | Undo | Redo | ToggleAdjust | CopyImage | CopyPath
             | Paste => "Image",
             ToggleAnimation | NextFrame | PrevFrame => "Animation and pages",
-            OpenSettings | ShowShortcuts | ShowAbout | CommandPalette | Quit => "App",
+            OpenSettings | ShowShortcuts | ShowAbout | CommandPalette | SetAsDefault | CheckUpdates | Quit => "App",
         }
     }
 }

@@ -48,6 +48,10 @@ const FRAME_TEXTURE_BUDGET: usize = 256 << 20;
 const FIT_SIDE_DEFAULT: u32 = 2560;
 /// How long an image must rest on screen before its full-resolution texture is uploaded.
 const FULL_TEXTURE_DELAY: Duration = Duration::from_millis(250);
+/// JPEGs with at least this many pixels are first decoded at about screen size.
+const LITE_MIN_PIXELS: u64 = 16_000_000;
+/// How long a picture opened at screen size rests on screen before its full size is decoded.
+const LITE_UPGRADE_DELAY: Duration = Duration::from_millis(400);
 /// Cached thumbnail textures, in bytes.
 const THUMB_BUDGET: usize = 192 << 20;
 
@@ -59,11 +63,15 @@ struct Shared {
     /// Longest side of the window's picture area in physical pixels, rounded up. Bigger images get a
     /// display copy of this size, so the texture uploaded when they appear is small.
     fit_side: AtomicU32,
+    /// The same side as it is, not rounded: decides how small a big photo may be decoded at first.
+    view_side: AtomicU32,
     /// Instant stand-ins for the image being opened, sent before its full decode starts.
     preview_tx: mpsc::Sender<PreviewMsg>,
     ctx: egui::Context,
     /// Album names of each photo of the Google Photos export being browsed.
     albums: std::sync::Mutex<Arc<HashMap<PathBuf, String>>>,
+    /// Pictures that must be decoded at full size, not at screen size.
+    full_wanted: std::sync::Mutex<HashSet<PathBuf>>,
 }
 
 /// What a worker knows about an image within a millisecond or two of being asked for it.
@@ -96,11 +104,14 @@ impl Early {
         }
         let (tx, rx) = mpsc::channel();
         let file = path.clone();
+        // No window yet: a picture area as long as the screen is the most the first frame can need.
+        let screen = crate::native::screen_long_side().unwrap_or(FIT_SIDE_DEFAULT);
+        let sides = ((screen.div_ceil(256) * 256).clamp(1024, 4096), screen);
         std::thread::spawn(move || {
             let started = Instant::now();
             let job = catch_unwind(|| {
                 let meta = glint_meta::read_metadata(&file).unwrap_or_default();
-                full_job(&file, 16384, FIT_SIDE_DEFAULT, &meta, None)
+                full_job(&file, 16384, sides, &meta, None, true)
             })
             .unwrap_or_else(|_| Job::Failed("the decoder crashed on this file".to_owned()));
             let _ = tx.send((job, started.elapsed().as_secs_f32() * 1000.0));
@@ -128,6 +139,8 @@ struct Full {
     converted: bool,
     /// Pages in the file (1 for everything but a multi-page TIFF).
     pages: usize,
+    /// Decoded at about screen size on purpose; the full size is one more decode away.
+    lite: bool,
 }
 
 enum Job {
@@ -141,7 +154,10 @@ enum Done {
     /// `saved` is the edit a Save baked into `written`, so it can be cleared from the picture.
     Task { result: glint_core::Result<()>, ok: String, written: Option<PathBuf>, saved: Option<Edit> },
     /// The first `moved` of `paths` are in `dir` now.
-    Moved { paths: Vec<PathBuf>, moved: usize, failed: Option<String>, dir: PathBuf, rejected: bool },
+    /// `landed` pairs each file that moved with where it is now; `asked` counts the pictures the user chose.
+    Moved { paths: Vec<PathBuf>, landed: Vec<(PathBuf, PathBuf)>, asked: usize, failed: Option<String>, dir: PathBuf, rejected: bool },
+    /// Something the user should know that is neither a success nor a failure of the job itself.
+    Note(String),
     /// Rejected files were put back where they came from.
     Restored { count: usize, failed: Option<String> },
     /// A batch conversion ended (finished or stopped).
@@ -326,7 +342,10 @@ fn decode_job(path: &Path, priority: Priority, shared: &Shared) -> Job {
     }
     let prepared = started.elapsed();
     let albums = shared.albums.lock().ok().and_then(|map| map.get(path).cloned());
-    let job = full_job(path, shared.max_side.load(Ordering::Relaxed), shared.fit_side.load(Ordering::Relaxed), &meta, albums);
+    let lite = !shared.full_wanted.lock().is_ok_and(|wanted| wanted.contains(path));
+    let max_side = shared.max_side.load(Ordering::Relaxed);
+    let sides = (shared.fit_side.load(Ordering::Relaxed), shared.view_side.load(Ordering::Relaxed));
+    let job = full_job(path, max_side, sides, &meta, albums, lite);
     if tracing() {
         let ms = |d: Duration| d.as_secs_f32() * 1000.0;
         eprintln!("[glint] {} ({priority:?}): details and preview {:.0} ms, whole job {:.0} ms", file_name(path), ms(prepared), ms(started.elapsed()));
@@ -353,14 +372,111 @@ fn send_preview(path: &Path, meta: &glint_meta::Metadata, shared: &Shared) {
     }
 }
 
-fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metadata, albums: Option<String>) -> Job {
-    let opts = DecodeOptions { max_dimension: Some(max_side), ..Default::default() };
+/// `GLINT_TEST_STAY_SMALL=1` keeps a picture at its screen-size decode until the user zooms in, so tests
+/// can edit and save in that state.
+fn stays_small() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GLINT_TEST_STAY_SMALL").is_some())
+}
+
+/// The side to decode a big JPEG down to for its first appearance, or None to decode it whole: the picture
+/// at a half or a quarter of its size, whichever is the smallest that still fills the window. Exact halves
+/// and quarters are what the decoder averages down to directly, with no second pass.
+fn lite_side(path: &Path, meta: &glint_meta::Metadata, view_side: u32, max_side: u32) -> Option<u32> {
+    let (w, h, format) = glint_decode::upright_size(path, meta.orientation).ok()?;
+    (format == ImageFormat::Jpeg).then(|| reduced_side((w, h), view_side.clamp(1024, max_side.max(1024))))?
+}
+
+/// The long side to decode a `w` x `h` picture at when the picture area is `need` pixels long: a quarter or
+/// half of the picture, whichever is the smallest that still fills the area. `None` for pictures that are
+/// too small to gain from it or that the area needs at more than half their size.
+fn reduced_side((w, h): (u32, u32), need: u32) -> Option<u32> {
+    if u64::from(w) * u64::from(h) < LITE_MIN_PIXELS {
+        return None;
+    }
+    [4, 2].into_iter().map(|k| w.max(h) / k).find(|&side| side >= need)
+}
+
+/// Puts a copy of `from` in the place of `to`, whole or not at all: the copy is written beside `to` and
+/// swapped in once it is complete. When that fails (a full disk, a locked file) `to` is as it was.
+fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut name = to.file_name().unwrap_or_default().to_os_string();
+    name.push(".glint-tmp");
+    let tmp = to.with_file_name(name);
+    let swapped = std::fs::copy(from, &tmp).and_then(|_| std::fs::rename(&tmp, to));
+    if swapped.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    swapped
+}
+
+/// Moves the file `is` back to where it `was`, under the name it had there. Only when something else has
+/// taken that name since does it get a numbered one.
+fn put_back(is: &Path, was: &Path) -> glint_core::Result<PathBuf> {
+    if was.exists() {
+        return glint_fileops::move_to(is, was.parent().unwrap_or(Path::new(".")));
+    }
+    std::fs::rename(is, was)?;
+    // The folder the reject made is only removed when nothing else is left in it.
+    if let Some(folder) = is.parent().filter(|dir| dir.file_name().is_some_and(|name| name == "_Rejected")) {
+        let _ = std::fs::remove_dir(folder);
+    }
+    Ok(was.to_path_buf())
+}
+
+/// Where each file of the list `before` is in the list `now`; `None` for one that left.
+fn moved_to<'a>(before: &[PathBuf], now: impl Iterator<Item = &'a Path>) -> Vec<Option<usize>> {
+    let now: HashMap<&Path, usize> = now.enumerate().map(|(i, path)| (path, i)).collect();
+    before.iter().map(|path| now.get(path.as_path()).copied()).collect()
+}
+
+/// The Google Photos details file of a picture, in whatever folder it lies; `None` unless it reads as one.
+fn details_file(path: &Path) -> Option<PathBuf> {
+    glint_takeout::sidecar_for(path).filter(|file| glint_takeout::read_details(file).is_ok())
+}
+
+/// A path that named `old` names `new` from now on.
+fn repoint(path: &mut PathBuf, old: &Path, new: &Path) {
+    if path == old {
+        *path = new.to_path_buf();
+    }
+}
+
+/// The file types of the save window, with the type of `ext` first so that it is the one offered.
+fn save_types(ext: &str) -> Vec<(&'static str, &'static [&'static str])> {
+    let mut types = SaveFormat::all().to_vec();
+    if let Some(at) = types.iter().position(|(_, extensions)| extensions.iter().any(|e| e.eq_ignore_ascii_case(ext))) {
+        let own = types.remove(at);
+        types.insert(0, own);
+    }
+    types
+}
+
+/// What was at `old` in `map` is at `new` from now on.
+fn rekey<V>(map: &RefCell<HashMap<PathBuf, V>>, old: &Path, new: &Path) {
+    let moved = map.borrow_mut().remove(old);
+    if let Some(value) = moved {
+        map.borrow_mut().insert(new.to_path_buf(), value);
+    }
+}
+
+fn full_job(
+    path: &Path,
+    max_side: u32,
+    (fit_side, view_side): (u32, u32),
+    meta: &glint_meta::Metadata,
+    albums: Option<String>,
+    lite: bool,
+) -> Job {
+    let reduce_to = if lite { lite_side(path, meta, view_side, max_side) } else { None };
+    let opts = DecodeOptions { max_dimension: Some(reduce_to.unwrap_or(max_side)), ..Default::default() };
     let started = Instant::now();
     let decoded = glint_decode::decode_file(path, &opts);
     let how = glint_decode::how_decoded();
     if tracing() {
         let ms = started.elapsed().as_secs_f32() * 1000.0;
-        eprintln!("[glint] {}: read {:.0} ms, decode {:.0} ms ({})", file_name(path), how.read_ms, ms - how.read_ms, how.route);
+        let aim = reduce_to.map_or_else(|| "full size".to_owned(), |side| format!("down to {side} px"));
+        eprintln!("[glint] {}: read {:.0} ms, decode {:.0} ms ({}; {aim})", file_name(path), how.read_ms, ms - how.read_ms, how.route);
     }
     match decoded {
         Ok(d) => {
@@ -399,6 +515,7 @@ fn full_job(path: &Path, max_side: u32, fit_side: u32, meta: &glint_meta::Metada
                 profile,
                 converted,
                 pages,
+                lite: reduce_to.is_some() && size != d.original_size,
             }))
         }
         Err(e) => Job::Failed(e.to_string()),
@@ -434,6 +551,12 @@ fn folder_name(path: &Path) -> Option<String> {
 
 /// A point in time as "2025-06-14 10:15 UTC".
 fn utc_text(time: SystemTime) -> Option<String> {
+    let (year, month, day, rest) = utc_date(time)?;
+    Some(format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", rest / 3_600, rest % 3_600 / 60))
+}
+
+/// Year, month, day and the seconds into that day, in UTC.
+fn utc_date(time: SystemTime) -> Option<(i64, i64, i64, i64)> {
     let secs = i64::try_from(time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs()).ok()?;
     let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Days since 1970 to a calendar date (proleptic Gregorian), counted from 1 March of year 0.
@@ -445,8 +568,11 @@ fn utc_text(time: SystemTime) -> Option<String> {
     let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
     let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
-    Some(format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", rest / 3_600, rest % 3_600 / 60))
+    Some((year, month, day, rest))
 }
+
+const MONTHS: [&str; 12] =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /// "1 photo", "26 photos".
 fn counted(n: usize, thing: &str) -> String {
@@ -507,6 +633,7 @@ fn page_job(path: &Path, page: usize, max_side: u32, fit_side: u32) -> Result<Bo
         profile: None,
         converted: false,
         pages: 1,
+        lite: false,
     }))
 }
 
@@ -537,6 +664,10 @@ struct Slot {
     converted: bool,
     /// Pages in the file (1 for everything but a multi-page TIFF).
     pages: usize,
+    /// Decoded at about screen size on purpose; the full size is one more decode away.
+    lite: bool,
+    /// Width of the decoded pixels relative to the picture in the file; below 1 for a reduced decode.
+    scale: f32,
 }
 
 /// CPU-side pixels of a decoded image. For opaque images they start out as the very buffer the texture was
@@ -628,7 +759,7 @@ impl Slot {
     /// The texture to draw at `zoom` (screen pixels per image pixel): the display copy is as sharp as the
     /// screen can show until the zoom passes its scale.
     fn texture(&self, zoom: f32) -> TextureHandle {
-        if zoom > self.tex_scale * 1.001 {
+        if zoom > self.tex_scale * self.scale * 1.001 {
             if let Some(full) = self.full.borrow().as_ref() {
                 return full.clone();
             }
@@ -638,7 +769,7 @@ impl Slot {
 
     /// Upload the full-resolution texture now if `zoom` shows more detail than the display copy holds.
     fn need_full(&self, ctx: &egui::Context, zoom: f32, nearest: bool) {
-        if self.tex_scale < 1.0 && zoom > self.tex_scale * 1.001 && self.full.borrow().is_none() {
+        if self.tex_scale < 1.0 && zoom > self.tex_scale * self.scale * 1.001 && self.full.borrow().is_none() {
             let tex = ctx.load_texture("image-full", egui::ImageData::Color(self.pixels.for_upload()), tex_options(nearest));
             *self.full.borrow_mut() = Some(tex);
             self.nearest.set(nearest);
@@ -733,6 +864,8 @@ struct Current {
     /// Page the user asked for; differs from `page` while it is being decoded.
     page_wanted: usize,
     page_busy: bool,
+    /// The full size of a picture opened at screen size has been asked for.
+    full_asked: bool,
 }
 
 /// A Google Photos export zip was opened: what to do with it is asked before anything is unpacked.
@@ -744,6 +877,176 @@ struct TakeoutPrompt {
     plan: Option<Result<glint_takeout::ImportPlan, String>>,
     dest: PathBuf,
     fix_dates: bool,
+}
+
+/// A Google Photos library on screen, and what the filter bar lets through.
+struct LibraryView {
+    dir: PathBuf,
+    /// Every photo, oldest first.
+    photos: Vec<LibraryPhoto>,
+    albums: Vec<(String, usize)>,
+    people: Vec<(String, usize)>,
+    /// Years that have photos, newest first.
+    years: Vec<(i64, usize)>,
+    filter: LibraryFilter,
+    /// How many photos the filter lets through.
+    shown: usize,
+    /// Photos that left since the library was opened, kept in case an undo brings them back.
+    gone: Vec<LibraryPhoto>,
+}
+
+struct LibraryPhoto {
+    photo: glint_takeout::Photo,
+    /// When it was taken, as (year, month); None when nothing says.
+    date: Option<(i64, i64)>,
+    /// Everything the search box looks through, in lower case.
+    words: String,
+}
+
+impl LibraryPhoto {
+    fn new(photo: glint_takeout::Photo) -> Self {
+        let date = photo.taken.or(photo.modified).and_then(utc_date).map(|(year, month, ..)| (year, month));
+        let mut words = file_name(&photo.path);
+        for more in photo.description.iter().chain(&photo.people).chain(&photo.albums) {
+            words.push(' ');
+            words.push_str(more);
+        }
+        Self { date, words: words.to_lowercase(), photo }
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct LibraryFilter {
+    album: Option<String>,
+    year: Option<i64>,
+    month: Option<i64>,
+    person: Option<String>,
+    favorites: bool,
+    text: String,
+}
+
+impl LibraryFilter {
+    fn lets(&self, item: &LibraryPhoto) -> bool {
+        let photo = &item.photo;
+        self.album.as_ref().is_none_or(|album| photo.albums.contains(album))
+            && self.year.is_none_or(|year| item.date.is_some_and(|(y, _)| y == year))
+            && self.month.is_none_or(|month| item.date.is_some_and(|(_, m)| m == month))
+            && self.person.as_ref().is_none_or(|person| photo.people.contains(person))
+            && (!self.favorites || photo.favorite)
+            && self.text.split_whitespace().all(|word| item.words.contains(&word.to_lowercase()))
+    }
+}
+
+impl LibraryView {
+    fn new(library: glint_takeout::Library, dir: PathBuf) -> Self {
+        let mut years: HashMap<i64, usize> = HashMap::new();
+        let photos: Vec<LibraryPhoto> = library
+            .photos
+            .into_iter()
+            .map(|photo| {
+                let item = LibraryPhoto::new(photo);
+                if let Some((year, _)) = item.date {
+                    *years.entry(year).or_default() += 1;
+                }
+                item
+            })
+            .collect();
+        let mut years: Vec<_> = years.into_iter().collect();
+        years.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let shown = photos.len();
+        Self { dir, photos, albums: library.albums, people: library.people, years, filter: LibraryFilter::default(), shown, gone: Vec::new() }
+    }
+
+    /// A photo left the library (deleted, moved away, rejected): it is no longer listed or counted.
+    fn forget(&mut self, path: &Path) {
+        let Some(at) = self.photos.iter().position(|item| item.photo.path == path) else { return };
+        let gone = self.photos.remove(at);
+        self.count(&gone, false);
+        self.gone.push(gone);
+    }
+
+    /// Photos whose files are there again (an undone delete or move) are listed again; tells whether any were.
+    fn bring_back(&mut self) -> bool {
+        let (back, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gone).into_iter().partition(|item| item.photo.path.exists());
+        self.gone = gone;
+        for item in &back {
+            self.count(item, true);
+        }
+        let any = !back.is_empty();
+        self.photos.extend(back);
+        self.shown = self.photos.iter().filter(|item| self.filter.lets(item)).count();
+        any
+    }
+
+    /// Adds a photo to the counts beside the albums, people and years, or takes it out of them.
+    fn count(&mut self, item: &LibraryPhoto, add: bool) {
+        fn step<K: PartialEq + Clone>(counts: &mut Vec<(K, usize)>, key: &K, add: bool) {
+            match counts.iter_mut().find(|(k, _)| k == key) {
+                Some((_, count)) if add => *count += 1,
+                Some((_, count)) => *count = count.saturating_sub(1),
+                None if add => counts.push((key.clone(), 1)),
+                None => {}
+            }
+            counts.retain(|(_, count)| *count > 0);
+        }
+        for album in &item.photo.albums {
+            step(&mut self.albums, album, add);
+        }
+        for person in &item.photo.people {
+            step(&mut self.people, person, add);
+        }
+        if let Some((year, _)) = item.date {
+            step(&mut self.years, &year, add);
+            self.years.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        }
+        self.shown = self.photos.iter().filter(|item| self.filter.lets(item)).count();
+    }
+
+    /// The same photo in the other folders of the export; they are not listed, but what happens to the
+    /// photo happens to them.
+    fn copies(&self, path: &Path) -> Vec<PathBuf> {
+        self.photos.iter().find(|item| item.photo.path == path).map_or_else(Vec::new, |item| item.photo.copies.clone())
+    }
+
+    /// The unedited originals an edited photo stands in for; not listed, they leave with the photo.
+    fn originals(&self, path: &Path) -> Vec<PathBuf> {
+        self.photos.iter().find(|item| item.photo.path == path).map_or_else(Vec::new, |item| item.photo.originals.clone())
+    }
+
+    /// A photo was renamed, with its album copies: it is found under its new name from now on.
+    fn rename(&mut self, old: &Path, new: &Path, copies: Vec<PathBuf>) {
+        if let Some(item) = self.photos.iter_mut().find(|item| item.photo.path == old) {
+            let mut photo = item.photo.clone();
+            photo.path = new.to_path_buf();
+            photo.copies = copies;
+            photo.originals.clear();
+            *item = LibraryPhoto::new(photo);
+        }
+        self.shown = self.photos.iter().filter(|item| self.filter.lets(item)).count();
+    }
+
+    fn entries(&self) -> Vec<glint_core::FileEntry> {
+        let entry = |item: &LibraryPhoto| glint_core::FileEntry {
+            path: item.photo.path.clone(),
+            name: file_name(&item.photo.path),
+            size: item.photo.size,
+            // The date that matters is when the photo was taken; the file's own is the export's.
+            modified: item.photo.taken.or(item.photo.modified),
+            format: ImageFormat::from_path(&item.photo.path),
+        };
+        self.photos.iter().filter(|item| self.filter.lets(item)).map(entry).collect()
+    }
+}
+
+/// One drop-down of the library's filter bar: "everything", then each choice with its photo count.
+fn filter_choice(ui: &mut egui::Ui, id: &str, all: &str, value: &mut Option<String>, choices: &[(String, usize)]) {
+    let shown = value.clone().unwrap_or_else(|| all.to_owned());
+    egui::ComboBox::from_id_salt(id).selected_text(shown).width(170.0).height(420.0).show_ui(ui, |ui| {
+        ui.selectable_value(value, None, all);
+        for (name, count) in choices {
+            ui.selectable_value(value, Some(name.clone()), format!("{name}  ({count})"));
+        }
+    });
 }
 
 /// A Google Photos export is being unpacked or read.
@@ -796,6 +1099,7 @@ impl Current {
             page: 0,
             page_wanted: 0,
             page_busy: false,
+            full_asked: false,
         }
     }
 
@@ -1007,6 +1311,15 @@ fn open_error(path: &Path, reason: &str) -> String {
     format!("Can't open {name}\nThe file may be damaged or not really an image.\n({reason})")
 }
 
+const RELEASES_URL: &str = "https://github.com/likeBloodMoon/glint/releases/latest";
+
+/// Whether to offer becoming the default viewer: on Windows, not in portable mode (which must leave no
+/// traces), and not when Glint is in the "Open with" list already. `GLINT_TEST_OFFER` shows it anywhere.
+fn should_offer_default() -> bool {
+    std::env::var_os("GLINT_TEST_OFFER").is_some()
+        || (cfg!(windows) && !glint_settings::is_portable() && !glint_shellreg::is_registered())
+}
+
 /// Where the copies handed to the print window live until the next start.
 fn print_dir() -> PathBuf {
     std::env::temp_dir().join("Glint print")
@@ -1034,8 +1347,11 @@ pub struct App {
     listing: Listing,
     /// The listing is a hand-picked set of files (drop or command line), not a folder.
     explicit: bool,
+    /// The first-run question may be shown (decided once at start).
+    offer_default: bool,
     /// The listing is a whole Google Photos export, in the order its photos were taken.
     library: bool,
+    lib: Option<LibraryView>,
     takeout_prompt: Option<TakeoutPrompt>,
     takeout_run: Option<TakeoutRun>,
     index: usize,
@@ -1098,11 +1414,15 @@ pub struct App {
     /// File the "replace the original?" question is about.
     confirm_save: Option<PathBuf>,
     confirm_close: bool,
+    /// A text box had the keyboard or a list was open when the last frame ended.
+    typing: bool,
     closing: bool,
     /// Star ratings read so far (from XMP sidecars or the files themselves).
     marks: RefCell<HashMap<PathBuf, glint_xmp::Mark>>,
     /// The last files sent to `_Rejected`, as (where they were, where they are), so Undo can bring them back.
     last_reject: Vec<(PathBuf, PathBuf)>,
+    /// How many pictures the user rejected then; the files include their details files and album copies.
+    last_reject_asked: usize,
     /// Folders that hold the unpacked pages of an archive, with the archive each came from.
     archives: HashMap<PathBuf, PathBuf>,
     /// Milliseconds after launch at which the window, a first preview and the full picture were on screen.
@@ -1148,7 +1468,9 @@ impl App {
             max_side: AtomicU32::new(8192),
             thumb_need: AtomicU32::new(120),
             fit_side: AtomicU32::new(FIT_SIDE_DEFAULT),
+            view_side: AtomicU32::new(FIT_SIDE_DEFAULT),
             albums: Default::default(),
+            full_wanted: Default::default(),
             preview_tx,
             ctx: ctx.clone(),
         });
@@ -1218,7 +1540,9 @@ impl App {
             dir: 0,
             listing: Listing::empty(),
             explicit: false,
+            offer_default: should_offer_default(),
             library: false,
+            lib: None,
             takeout_prompt: None,
             takeout_run: None,
             index: 0,
@@ -1271,9 +1595,11 @@ impl App {
             adjusting: false,
             confirm_save: None,
             confirm_close: false,
+            typing: false,
             closing: false,
             marks: RefCell::new(HashMap::new()),
             last_reject: Vec::new(),
+            last_reject_asked: 0,
             archives: HashMap::new(),
             launch: [None; 3],
             launch_pending: [false; 2],
@@ -1398,39 +1724,6 @@ impl App {
         if library.photos.is_empty() {
             return self.toasts.push(ToastKind::Error, "No pictures were found in this Google Photos export");
         }
-        let mut albums = HashMap::new();
-        let entries = library
-            .photos
-            .iter()
-            .map(|photo| {
-                if !photo.albums.is_empty() {
-                    albums.insert(photo.path.clone(), photo.albums.join(", "));
-                }
-                glint_core::FileEntry {
-                    path: photo.path.clone(),
-                    name: file_name(&photo.path),
-                    size: photo.size,
-                    // The date that matters is when the photo was taken; the file's own is the export's.
-                    modified: photo.taken.or(photo.modified),
-                    format: ImageFormat::from_path(&photo.path),
-                }
-            })
-            .collect();
-        if let Ok(mut shared) = self.shared.albums.lock() {
-            *shared = Arc::new(albums);
-        }
-        let ascending = self.settings.sort_ascending;
-        let listing = Listing::from_entries(dir, entries, glint_core::SortKey::Modified, ascending);
-        // Land on the newest photo, the way Google Photos opens.
-        let newest = if ascending { listing.len() - 1 } else { 0 };
-        // Leaving an earlier library must not wipe the album names just set.
-        self.library = false;
-        self.set_listing(ctx, listing, newest, true);
-        self.library = true;
-        self.crop = None;
-        self.gallery_open = true;
-        self.gallery_focus = newest;
-        self.slideshow.stop();
         let (photos, albums) = (counted(library.photos.len(), "photo"), counted(library.albums.len(), "album"));
         let mut text = format!("Google Photos export: {photos} in {albums}, by date taken");
         if library.duplicates > 0 {
@@ -1439,7 +1732,88 @@ impl App {
         if library.videos > 0 {
             text.push_str(&format!(". {} not shown", counted(library.videos, "video")));
         }
+        let albums: HashMap<_, _> = library
+            .photos
+            .iter()
+            .filter(|photo| !photo.albums.is_empty())
+            .map(|photo| (photo.path.clone(), photo.albums.join(", ")))
+            .collect();
+        if let Ok(mut shared) = self.shared.albums.lock() {
+            *shared = Arc::new(albums);
+        }
+        // Land on the newest photo, the way Google Photos opens.
+        self.library_listing(ctx, LibraryView::new(library, dir));
+        self.crop = None;
+        self.gallery_open = true;
+        self.slideshow.stop();
         self.toasts.push(ToastKind::Success, text);
+    }
+
+    /// List the photos the filter lets through, staying on the photo in view when it is still among them.
+    fn library_listing(&mut self, ctx: &egui::Context, mut view: LibraryView) {
+        let keep = self.listing.get(self.gallery_focus).or_else(|| self.listing.get(self.index)).map(|e| e.path.clone());
+        let entries = view.entries();
+        view.shown = entries.len();
+        let ascending = self.settings.sort_ascending;
+        let listing = Listing::from_entries(view.dir.clone(), entries, glint_core::SortKey::Modified, ascending);
+        let newest = if ascending { listing.len().saturating_sub(1) } else { 0 };
+        let index = keep.and_then(|path| listing.index_of(&path)).unwrap_or(newest);
+        // Leaving a library clears what belongs to it; this is the same library, so it is kept.
+        self.library = false;
+        self.set_listing(ctx, listing, index, true);
+        self.library = true;
+        self.lib = Some(view);
+        self.gallery_focus = index;
+    }
+
+    /// The row above the gallery of a Google Photos library: narrow it down by album, date, person or words.
+    fn library_bar(&mut self, ctx: &egui::Context) {
+        let Some(view) = &mut self.lib else { return };
+        let before = view.filter.clone();
+        egui::TopBottomPanel::top("library_filter").show(ctx, |ui| {
+            ui.add_space(3.0);
+            // In a narrow window the bar goes on in a second row instead of running out of the window.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                let filter = &mut view.filter;
+                filter_choice(ui, "library_album", "All albums", &mut filter.album, &view.albums);
+                let year_text = filter.year.map_or_else(|| "Any year".to_owned(), |year| year.to_string());
+                egui::ComboBox::from_id_salt("library_year").selected_text(year_text).width(90.0).height(420.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut filter.year, None, "Any year");
+                    for (year, count) in &view.years {
+                        ui.selectable_value(&mut filter.year, Some(*year), format!("{year}  ({count})"));
+                    }
+                });
+                if filter.year.is_none() {
+                    filter.month = None;
+                } else {
+                    let month_text = filter.month.map_or("Any month", |month| MONTHS[(month - 1).clamp(0, 11) as usize]);
+                    egui::ComboBox::from_id_salt("library_month").selected_text(month_text).width(100.0).height(420.0).show_ui(ui, |ui| {
+                        // Thirteen rows: a little closer together they all fit without scrolling.
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.selectable_value(&mut filter.month, None, "Any month");
+                        for (number, name) in (1..).zip(MONTHS) {
+                            ui.selectable_value(&mut filter.month, Some(number), name);
+                        }
+                    });
+                }
+                if !view.people.is_empty() {
+                    filter_choice(ui, "library_person", "Everyone", &mut filter.person, &view.people);
+                }
+                ui.toggle_value(&mut filter.favorites, "Favourites");
+                ui.add(egui::TextEdit::singleline(&mut filter.text).hint_text("Search names, people, descriptions").desired_width(230.0));
+                if *filter != LibraryFilter::default() && ui.button("Clear").clicked() {
+                    *filter = LibraryFilter::default();
+                }
+                ui.weak(format!("{} of {}", view.shown, counted(view.photos.len(), "photo")));
+            });
+            ui.add_space(3.0);
+        });
+        if view.filter != before {
+            if let Some(view) = self.lib.take() {
+                self.library_listing(ctx, view);
+            }
+        }
     }
 
     /// Open a picture or folder; `remember` puts a picture on the recent list.
@@ -1524,6 +1898,7 @@ impl App {
         self.watcher = (!explicit).then(|| Watcher::new(&listing.dir));
         self.explicit = explicit;
         if std::mem::take(&mut self.library) {
+            self.lib = None;
             if let Ok(mut albums) = self.shared.albums.lock() {
                 *albums = Default::default();
             }
@@ -1575,6 +1950,21 @@ impl App {
         let len = self.listing.len();
         self.gallery.clear_selection();
         self.gallery.retain(len, &|i| (i < len).then_some(i));
+        self.gallery_selected = 0;
+        self.gallery_focus = self.gallery_focus.min(len.saturating_sub(1));
+        self.fix_compare();
+    }
+
+    /// Files left the listing, which held `before` in this order: the grid's focus goes to the next file that
+    /// stayed. Telling the grid that nothing moved would let it mistake the shifted position of the open
+    /// picture for a new picture and jump there, and the next key would act on a photo nobody chose.
+    fn listing_shrank(&mut self, before: &[PathBuf]) {
+        self.thumb_range = 0..0;
+        let len = self.listing.len();
+        let now = (0..len).filter_map(|i| self.listing.get(i)).map(|e| e.path.as_path());
+        let moved = moved_to(before, now);
+        self.gallery.clear_selection();
+        self.gallery.retain(len, &|i| moved.get(i).copied().flatten());
         self.gallery_selected = 0;
         self.gallery_focus = self.gallery_focus.min(len.saturating_sub(1));
         self.fix_compare();
@@ -1959,7 +2349,67 @@ impl App {
             animated: full.animated,
             converted: full.converted,
             pages: full.pages,
+            lite: full.lite,
+            scale: full.size.0 as f32 / full.original_size.0.max(1) as f32,
         }
+    }
+
+    /// Ask for the full size of a picture that was opened at screen size.
+    fn want_full(&mut self, path: PathBuf) {
+        if let Ok(mut wanted) = self.shared.full_wanted.lock() {
+            wanted.insert(path.clone());
+        }
+        self.loader.request(path, Priority::Current);
+    }
+
+    /// A picture opened at screen size gets its full size when the user zooms past what the small decode
+    /// holds, or once it has rested on screen for a moment, so that zooming in later is instant.
+    fn sync_lite(&mut self, ctx: &egui::Context, now: Instant) {
+        self.sync_lite_other();
+        let zoom = self.view.zoom;
+        let busy = self.is_loading() || ctx.input(|i| i.pointer.any_down());
+        let Some(cur) = &mut self.current else { return };
+        if !cur.slot.lite || cur.full_asked {
+            return;
+        }
+        let Some(path) = cur.path.clone() else { return };
+        let needed = zoom > cur.slot.scale * 1.001;
+        let rested = now.duration_since(cur.shown_at);
+        if !needed && (busy || rested < LITE_UPGRADE_DELAY || stays_small()) {
+            ctx.request_repaint_after(LITE_UPGRADE_DELAY.saturating_sub(rested).max(Duration::from_millis(30)));
+            return;
+        }
+        cur.full_asked = true;
+        self.want_full(path);
+    }
+
+    /// The picture in the right pane of a comparison is there to be looked at closely: it gets its full
+    /// size as soon as it is on screen, whatever the left pane is doing.
+    fn sync_lite_other(&mut self) {
+        let Some(other) = self.compare.as_ref().map(|c| c.other.clone()) else { return };
+        if !self.cache.peek(&other).is_some_and(|slot| slot.lite) {
+            return;
+        }
+        let asked = self.shared.full_wanted.lock().is_ok_and(|wanted| wanted.contains(&other));
+        if !asked {
+            self.want_full(other);
+        }
+    }
+
+    /// The full size of the picture on screen arrived: swap it in under the same view and edits.
+    fn upgrade_current(&mut self, ctx: &egui::Context, mut slot: Slot) {
+        let Some(cur) = &mut self.current else { return };
+        // "Opened in" and "Loading" keep telling how the picture first appeared.
+        slot.decode_ms = cur.slot.decode_ms;
+        slot.rows = cur.slot.rows.clone();
+        cur.slot.release_full();
+        cur.slot = slot;
+        (cur.edited, cur.preview, cur.hist) = (None, None, None);
+        let dirty = cur.dirty();
+        if dirty {
+            self.rebuild_edit(ctx);
+        }
+        ctx.request_repaint();
     }
 
     /// Step through the pages of a multi-page file.
@@ -2039,6 +2489,10 @@ impl App {
     }
 
     fn activate(&mut self, ctx: &egui::Context, path: &Path, slot: Slot) {
+        // Full sizes asked for the picture that is leaving are no longer wanted.
+        if let Ok(mut asked) = self.shared.full_wanted.lock() {
+            asked.clear();
+        }
         let entry = self.listing.index_of(path).and_then(|i| self.listing.get(i));
         let name = entry.map_or_else(|| file_name(path), |e| e.name.clone());
         let (size, modified) = (entry.map_or(0, |e| e.size), entry.and_then(|e| e.modified));
@@ -2228,6 +2682,21 @@ impl App {
                 self.thumbs.insert(path, tex, bytes);
             }
             Job::Full(full) => {
+                if !full.lite {
+                    if let Ok(mut asked) = self.shared.full_wanted.lock() {
+                        asked.remove(&path);
+                    }
+                    // The full size of a picture that is in the cache at screen size replaces it there, and
+                    // on screen when it is the one being looked at.
+                    if self.cache.peek(&path).is_some_and(|slot| slot.lite) {
+                        let shown = self.current.as_ref().is_some_and(|c| c.slot.lite && c.path.as_deref() == Some(path.as_path()));
+                        let slot = self.upload(ctx, &path, *full, ms);
+                        if shown {
+                            self.upgrade_current(ctx, slot);
+                        }
+                        return;
+                    }
+                }
                 let wanted = self.want.as_deref() == Some(path.as_path()) && !self.showing(&path);
                 if full.size.0.max(full.size.1) > self.shared.max_side.load(Ordering::Relaxed) {
                     // Decoded before the GPU's texture limit was known and it turned out too big.
@@ -2347,39 +2816,55 @@ impl App {
                         Err(reason) => self.toasts.push(ToastKind::Error, format!("Could not open {name}: {reason}")),
                     }
                 }
+                Done::Note(text) => self.toasts.push(ToastKind::Info, text),
                 Done::Restored { count, failed } => {
-                    // The folder watcher lists them again within a couple of seconds.
+                    // The folder watcher lists them again within a couple of seconds; a library is not a
+                    // folder, so it puts them back itself.
+                    if let Some(mut view) = self.lib.take() {
+                        if view.bring_back() {
+                            self.library_listing(ctx, view);
+                        } else {
+                            self.lib = Some(view);
+                        }
+                    }
                     match failed {
                         Some(e) => self.toasts.push(ToastKind::Error, format!("Could not bring everything back: {e}")),
                         None if count == 1 => self.toasts.push(ToastKind::Success, "Picture brought back"),
                         None => self.toasts.push(ToastKind::Success, format!("{count} pictures brought back")),
                     }
                 }
-                Done::Moved { paths, moved: count, failed, dir, rejected } => {
+                Done::Moved { paths, landed, asked, failed, dir, rejected } => {
                     for path in &paths {
                         self.saving.remove(path);
                     }
+                    let count = landed.len();
                     let moved = &paths[..count.min(paths.len())];
                     for path in moved {
                         self.marks.borrow_mut().remove(path);
                     }
-                    if rejected && !moved.is_empty() {
-                        self.last_reject =
-                            moved.iter().map(|p| (p.clone(), dir.join(p.file_name().unwrap_or_default()))).collect();
+                    // A photo of a Google Photos library that was moved away still has its album copies.
+                    let stays = !rejected && self.lib.as_ref().is_some_and(|view| moved.iter().any(|p| !view.copies(p).is_empty()));
+                    if rejected && !landed.is_empty() {
+                        self.last_reject = landed;
+                        self.last_reject_asked = asked;
                     }
                     self.forget(ctx, moved);
                     let place = file_name(&dir);
                     match failed {
-                        None if rejected && count == 1 => {
+                        None if stays => self.toasts.push(
+                            ToastKind::Info,
+                            format!("Moved to {place}. A copy is still in its album in the export, so the photo shows again next time"),
+                        ),
+                        None if rejected && asked == 1 => {
                             self.toasts.push(ToastKind::Success, "Rejected (moved to _Rejected). Ctrl+Z brings it back")
                         }
                         None if rejected => self
                             .toasts
-                            .push(ToastKind::Success, format!("{count} pictures moved to _Rejected. Ctrl+Z brings them back")),
+                            .push(ToastKind::Success, format!("{asked} pictures moved to _Rejected. Ctrl+Z brings them back")),
                         Some(e) if count == 0 => self.toasts.push(ToastKind::Error, format!("Could not move: {e}")),
                         Some(e) => self.toasts.push(ToastKind::Error, format!("Moved {count} to {place}, then stopped: {e}")),
-                        None if count == 1 => self.toasts.push(ToastKind::Success, format!("Moved to {place}")),
-                        None => self.toasts.push(ToastKind::Success, format!("Moved {count} files to {place}")),
+                        None if asked == 1 => self.toasts.push(ToastKind::Success, format!("Moved to {place}")),
+                        None => self.toasts.push(ToastKind::Success, format!("Moved {asked} pictures to {place}")),
                     }
                 }
                 Done::Page { path, page, result, ms } => self.show_page(ctx, &path, page, result, ms),
@@ -2595,7 +3080,7 @@ impl App {
         if cur.slot.tex_scale >= 1.0 || cur.edited.is_some() || cur.animating() || cur.slot.full.borrow().is_some() {
             return;
         }
-        let needed = zoom > cur.slot.tex_scale * 1.001;
+        let needed = zoom > cur.slot.tex_scale * cur.slot.scale * 1.001;
         let rested = now.duration_since(cur.shown_at);
         if !needed && (busy || rested < FULL_TEXTURE_DELAY) {
             ctx.request_repaint_after(FULL_TEXTURE_DELAY.saturating_sub(rested).max(Duration::from_millis(30)));
@@ -2660,6 +3145,58 @@ impl App {
             let _ = tx.send(Done::Edit { generation, path, image, color });
             ctx.request_repaint();
         });
+    }
+
+    /// Put Glint in the "Open with" list, then hand over to Windows: only the user may pick a default app.
+    fn become_default(&mut self, ctx: &egui::Context) {
+        self.settings.offered_default = true;
+        self.mark_dirty(ctx);
+        let registered = std::env::current_exe().map_err(glint_core::GlintError::from).and_then(|exe| glint_shellreg::register(&exe));
+        match registered {
+            Ok(()) => {
+                let _ = glint_shellreg::open_default_apps_settings();
+                self.toasts.push(
+                    ToastKind::Success,
+                    "Glint is now in the \"Open with\" list. Windows asks you to pick it yourself: choose Glint under Default apps",
+                );
+            }
+            Err(e) => self.toasts.push(ToastKind::Error, format!("Could not set Glint up as a photo viewer: {e}")),
+        }
+    }
+
+    /// Asked once, on the first start: a small card in the corner, not a dialog in the way.
+    fn first_run_offer(&mut self, ctx: &egui::Context) {
+        if self.settings.offered_default || !self.offer_default {
+            return;
+        }
+        let mut answer = None;
+        egui::Area::new(egui::Id::new("first_run_offer"))
+            .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -110.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label("Open your photos with Glint from now on?");
+                    ui.weak("It joins the \"Open with\" list; you confirm the default in Windows.");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes, set it up").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Not now").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            });
+        match answer {
+            Some(true) => self.become_default(ctx),
+            Some(false) => {
+                self.settings.offered_default = true;
+                self.mark_dirty(ctx);
+                self.toasts.push(ToastKind::Info, "You can do it later from the command palette (Ctrl+K)");
+            }
+            None => {}
+        }
     }
 
     fn mark_dirty(&mut self, ctx: &egui::Context) {
@@ -2837,12 +3374,12 @@ impl App {
             }
             Undo if !self.last_reject.is_empty() && (grid || self.editable().is_none_or(|c| c.undo.is_empty())) => {
                 let files = std::mem::take(&mut self.last_reject);
+                let asked = self.last_reject_asked;
                 let (tx, ctx) = (self.done_tx.clone(), ctx.clone());
                 std::thread::spawn(move || {
                     let (mut count, mut failed) = (0, None);
                     for (was, is) in &files {
-                        let home = was.parent().unwrap_or(Path::new("."));
-                        match glint_fileops::move_to(is, home) {
+                        match put_back(is, was) {
                             Ok(back) => {
                                 let _ = glint_xmp::follow_rename(is, &back);
                                 count += 1;
@@ -2853,6 +3390,7 @@ impl App {
                             }
                         }
                     }
+                    let count = if failed.is_none() { asked } else { count };
                     let _ = tx.send(Done::Restored { count, failed });
                     ctx.request_repaint();
                 });
@@ -2861,9 +3399,6 @@ impl App {
             Reject => {
                 let paths = self.targets();
                 let Some(dir) = paths.first().and_then(|p| p.parent()).map(|d| d.join("_Rejected")) else { return };
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    return self.toasts.push(ToastKind::Error, format!("Could not create the _Rejected folder: {e}"));
-                }
                 self.move_files(ctx, paths, dir, true);
             }
             ToggleCompare => self.toggle_compare(ctx),
@@ -2951,6 +3486,9 @@ impl App {
                 self.slideshow.stop();
                 self.resize = Some(ResizeDialog::new(size));
             }
+            ToggleGallery if self.gallery_open && self.lib.is_some() && self.listing.is_empty() => {
+                self.toasts.push(ToastKind::Info, "No photos match these filters. Clear them to see the library");
+            }
             ToggleGallery => {
                 self.crop = None;
                 self.gallery_open = !self.gallery_open;
@@ -3018,6 +3556,13 @@ impl App {
             OpenSettings => self.show_settings = true,
             ShowShortcuts => self.show_shortcuts = true,
             ShowAbout => self.show_about = true,
+            SetAsDefault => self.become_default(ctx),
+            CheckUpdates => {
+                let result = glint_fileops::open_url(RELEASES_URL);
+                let version = env!("CARGO_PKG_VERSION");
+                let text = format!("This is Glint {version}. The page with the latest version is opening in your browser.");
+                self.report(result, &text);
+            }
             CommandPalette => self.palette.open(),
             Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
@@ -3098,14 +3643,29 @@ impl App {
         // the picture data is not re-compressed.
         let only_turned = edit.crop.is_none() && edit.resize.is_none() && edit.adj.is_identity();
         let lossless = (only_turned && matches!(format, SaveFormat::Jpeg { .. })).then(|| turn_of(&edit));
+        // In a Google Photos library the photo's album copies are the same photo: they get the saved version
+        // too, or the next start would show the old one beside the new one.
+        let copies = self.lib.as_ref().map_or_else(Vec::new, |view| view.copies(&path));
+        let note = self.done_tx.clone();
         self.spawn(ctx, ok, Some(path.clone()), Some(edit), move || {
-            if let Some(turn) = lossless {
-                if glint_edit::rotate_jpeg_lossless(&path, turn)? {
-                    return Ok(());
+            let copies: Vec<_> = copies.into_iter().filter(|copy| glint_takeout::same_file(&path, copy)).collect();
+            let saved = (|| {
+                if let Some(turn) = lossless {
+                    if glint_edit::rotate_jpeg_lossless(&path, turn)? {
+                        return Ok(());
+                    }
+                }
+                let keep_profile = !source.converted;
+                source.with_pixels(|pixels| glint_edit::save_with_options(pixels, &path, format, Some(&path), keep_profile))
+            })();
+            if saved.is_ok() {
+                let stale = copies.iter().filter(|copy| replace_with_copy(&path, copy).is_err()).count();
+                if stale > 0 {
+                    let text = "Saved, but a copy of this photo in an album of the export could not be replaced and keeps the old version";
+                    let _ = note.send(Done::Note(text.to_owned()));
                 }
             }
-            let keep_profile = !source.converted;
-            source.with_pixels(|pixels| glint_edit::save_with_options(pixels, &path, format, Some(&path), keep_profile))
+            saved
         });
     }
 
@@ -3202,11 +3762,14 @@ impl App {
         }
     }
 
-    /// Move `paths` into `dir` on a background thread; the listing follows when it is done.
+    /// Move `paths` into `dir` on a background thread; the listing follows when it is done. Rejected files
+    /// go to the `_Rejected` folder beside each of them instead, and take their album copies along.
     fn move_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, dir: PathBuf, rejected: bool) {
         if paths.is_empty() {
             return;
         }
+        let asked = paths.len();
+        let paths = self.with_partners(&paths, rejected);
         if paths.iter().any(|p| self.saving.contains(p)) {
             return self.toasts.push(ToastKind::Info, "Still saving this file");
         }
@@ -3217,12 +3780,14 @@ impl App {
         self.saving.extend(paths.iter().cloned());
         let (tx, ctx) = (self.done_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let (mut moved, mut failed) = (0, None);
+            let (mut landed, mut failed) = (Vec::new(), None);
             for path in &paths {
-                match glint_fileops::move_to(path, &dir) {
+                let to = if rejected { path.parent().unwrap_or(Path::new(".")).join("_Rejected") } else { dir.clone() };
+                let moved = std::fs::create_dir_all(&to).map_err(glint_core::GlintError::from).and_then(|()| glint_fileops::move_to(path, &to));
+                match moved {
                     Ok(now) => {
                         let _ = glint_xmp::follow_rename(path, &now);
-                        moved += 1;
+                        landed.push((path.clone(), now));
                     }
                     Err(e) => {
                         failed = Some(e.to_string());
@@ -3230,7 +3795,7 @@ impl App {
                     }
                 }
             }
-            let _ = tx.send(Done::Moved { paths, moved, failed, dir, rejected });
+            let _ = tx.send(Done::Moved { paths, landed, asked, failed, dir, rejected });
             ctx.request_repaint();
         });
     }
@@ -3266,7 +3831,10 @@ impl App {
 
     fn delete(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
         let (mut gone, mut failed) = (Vec::new(), None);
-        for path in paths {
+        let asked = paths.len();
+        let paths = self.with_partners(paths, true);
+        let pictures = paths.iter().filter(|p| glint_core::is_supported_path(p)).count();
+        for path in &paths {
             match glint_fileops::delete_to_recycle_bin(path) {
                 Ok(()) => {
                     let _ = glint_xmp::remove(path);
@@ -3281,11 +3849,39 @@ impl App {
         }
         let count = gone.len();
         self.forget(ctx, &gone);
+        let copies = if pictures > asked { " (with the copies of it in the export)" } else { "" };
         match failed {
             Some(e) => self.toasts.push(ToastKind::Error, format!("Could not delete: {e}")),
-            None if count == 1 => self.toasts.push(ToastKind::Success, "Moved to the Recycle Bin"),
-            None => self.toasts.push(ToastKind::Success, format!("{count} files moved to the Recycle Bin")),
+            None if asked == 1 => self.toasts.push(ToastKind::Success, format!("Moved to the Recycle Bin{copies}")),
+            None => self.toasts.push(ToastKind::Success, format!("{asked} pictures moved to the Recycle Bin")),
         }
+        let _ = count;
+    }
+
+    /// The pictures in `paths` with what belongs to them and has to share their fate, pictures first. In any
+    /// folder of a Google Photos export that is each picture's details file. In a library, with `all`, it is
+    /// also the album copies (only those that are the same file byte for byte) and the unedited original an
+    /// edited photo stands in for: left behind, they would bring the photo back at the next start.
+    fn with_partners(&self, paths: &[PathBuf], all: bool) -> Vec<PathBuf> {
+        let mut files = paths.to_vec();
+        let mut keeps_details = HashSet::new();
+        if let Some(view) = &self.lib {
+            for path in paths {
+                let originals = view.originals(path);
+                if all {
+                    files.extend(view.copies(path).into_iter().filter(|copy| glint_takeout::same_file(path, copy)));
+                    files.extend(originals);
+                } else if !originals.is_empty() {
+                    // The original stays and still needs the details file the two share.
+                    keeps_details.insert(path.clone());
+                }
+            }
+        }
+        let details: Vec<_> = files.iter().filter(|p| !keeps_details.contains(*p)).filter_map(|p| details_file(p)).collect();
+        files.extend(details);
+        let mut seen = HashSet::new();
+        files.retain(|file| seen.insert(file.clone()));
+        files
     }
 
     /// `paths` left the folder (deleted or moved away): drop everything known about them and move on.
@@ -3295,11 +3891,15 @@ impl App {
         }
         let mut next_shown = None;
         let mut emptied = false;
+        let before: Vec<PathBuf> = (0..self.listing.len()).filter_map(|i| self.listing.get(i)).map(|e| e.path.clone()).collect();
         for path in paths {
             self.cache.remove(path);
             self.thumbs.remove(path);
             self.failed.remove(path);
             self.stash.remove(path);
+            if let Some(view) = &mut self.lib {
+                view.forget(path);
+            }
             if let Some(cur) = self.current.as_mut().filter(|c| c.path.as_deref() == Some(path.as_path())) {
                 cur.stale = true; // gone from disk: its edits must not be kept for later
             }
@@ -3318,7 +3918,7 @@ impl App {
                 }
             }
         }
-        self.listing_changed();
+        self.listing_shrank(&before);
         self.slideshow.set_len(self.listing.len());
         match next_shown {
             Some(next) => {
@@ -3328,20 +3928,60 @@ impl App {
             None if emptied => self.clear_current(ctx),
             None => self.reindex(),
         }
-        if self.listing.is_empty() && self.error.is_none() && self.current.is_none() {
+        if self.listing.is_empty() && self.lib.is_some() {
+            // The last match of a library's filter left: back to the grid, which says so and has the filter.
+            self.error = None;
+            self.gallery_open = true;
+        } else if self.listing.is_empty() && self.error.is_none() && self.current.is_none() {
             self.error = Some("No images in this folder".to_owned());
         }
     }
 
     fn do_rename(&mut self, ctx: &egui::Context, old: &Path, new_name: &str) {
+        // In a Google Photos library the details live in a file beside the picture, and the same photo sits
+        // in every album it is in: both follow the new name, or the photo would come back changed next time.
+        // An edited photo shares its details file with the original it stands in for: that one is copied.
+        let (copies, shared) = match &self.lib {
+            Some(view) => (
+                view.copies(old).into_iter().filter(|copy| glint_takeout::same_file(old, copy)).collect(),
+                !view.originals(old).is_empty(),
+            ),
+            None => (Vec::new(), false),
+        };
+        let sidecars: Vec<_> = std::iter::once(old).chain(copies.iter().map(PathBuf::as_path)).map(details_file).collect();
         let new_path = match glint_fileops::rename(old, new_name) {
             Ok(path) => path,
             Err(e) => return self.toasts.push(ToastKind::Error, format!("Could not rename: {e}")),
         };
         let _ = glint_xmp::follow_rename(old, &new_path);
+        let mut renamed_copies = Vec::new();
+        let mut left_behind = 0;
+        for copy in &copies {
+            match glint_fileops::rename(copy, new_name) {
+                Ok(now) => renamed_copies.push(now),
+                Err(_) => {
+                    left_behind += 1;
+                    renamed_copies.push(copy.clone());
+                }
+            }
+        }
+        for (sidecar, now) in sidecars.iter().zip(std::iter::once(&new_path).chain(&renamed_copies)) {
+            if let Some(sidecar) = sidecar {
+                left_behind += usize::from(glint_takeout::rename_sidecar(sidecar, now, shared).is_err());
+            }
+        }
+        if left_behind > 0 {
+            self.toasts.push(ToastKind::Info, "Renamed, but not every album copy or details file could follow");
+        } else if shared {
+            self.toasts.push(ToastKind::Info, "Renamed. Its unedited original is a photo of its own from now on");
+        }
         let key = old.to_path_buf();
-        if let Some(mark) = self.marks.borrow_mut().remove(&key) {
-            self.marks.borrow_mut().insert(new_path.clone(), mark);
+        rekey(&self.marks, old, &new_path);
+        if let Some(view) = &mut self.lib {
+            view.rename(old, &new_path, renamed_copies);
+        }
+        if let Some(compare) = &mut self.compare {
+            repoint(&mut compare.other, old, &new_path);
         }
         if let Some(slot) = self.cache.remove(&key) {
             let bytes = slot.bytes();
@@ -3386,7 +4026,8 @@ impl App {
             None => (None, "clipboard.png".to_owned()),
         };
         let (source, original, edit, pages) = (cur.source(), cur.path.clone(), cur.edit, cur.slot.pages);
-        let Some(mut target) = crate::native::save_image(dir, &suggested, SaveFormat::all()) else { return };
+        let own = suggested.rsplit('.').next().unwrap_or_default().to_owned();
+        let Some(mut target) = crate::native::save_image(dir, &suggested, &save_types(&own)) else { return };
         let format = SaveFormat::from_path(&target, quality).unwrap_or_else(|| {
             // An extension Glint cannot write: the bytes will be PNG, so the name has to say so.
             let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
@@ -3476,6 +4117,8 @@ impl App {
                     animated: false,
                     converted: false,
                     pages: 1,
+                    lite: false,
+                    scale: 1.0,
                 };
                 self.want = None;
                 self.gallery_open = false;
@@ -3571,6 +4214,7 @@ impl App {
         }
 
         if self.gallery_open {
+            self.library_bar(ctx);
             return self.gallery_ui(ctx, dark);
         }
 
@@ -3754,8 +4398,9 @@ impl App {
         self.hovered = resp.hovered_pixel.filter(|_| !previewing);
         // Decodes from now on make their display copy for a picture area of this size.
         let vp = self.canvas.viewport();
-        let side = ((vp[0].max(vp[1]).ceil() as u32).div_ceil(256) * 256).clamp(1024, 4096);
-        self.shared.fit_side.store(side, Ordering::Relaxed);
+        let view = vp[0].max(vp[1]).ceil() as u32;
+        self.shared.fit_side.store((view.div_ceil(256) * 256).clamp(1024, 4096), Ordering::Relaxed);
+        self.shared.view_side.store(view.max(1), Ordering::Relaxed);
         if crop_bar.apply || crop_overlay.apply {
             self.apply_crop(ctx);
         } else if crop_bar.cancel || crop_overlay.cancel {
@@ -3787,14 +4432,20 @@ impl App {
         let cell = self.settings.gallery_cell.clamp(MIN_CELL, MAX_CELL);
         self.shared.thumb_need.store((cell * ctx.pixels_per_point()) as u32, Ordering::Relaxed);
         let modal = self.modal_open();
+        // While the search box has the keyboard the pictures stay as they are; only the keys are not theirs.
+        if self.typing || ctx.wants_keyboard_input() {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))));
+        }
         let fill = glint_ui_theme::canvas_color(self.settings.background, dark).unwrap_or(ctx.style().visuals.panel_fill);
+        let filtered = self.lib.is_some();
         let (listing, thumbs, index, marks) = (&self.listing, &self.thumbs, self.index, &self.marks);
         let gallery = &mut self.gallery;
         let resp = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(fill))
             .show(ctx, |ui| {
                 if listing.is_empty() {
-                    ui.centered_and_justified(|ui| ui.label("No images in this folder"));
+                    let why = if filtered { "No photos match these filters" } else { "No images in this folder" };
+                    ui.centered_and_justified(|ui| ui.label(why));
                     return None;
                 }
                 let resp = ui.add_enabled_ui(!modal, |ui| {
@@ -4053,7 +4704,9 @@ impl App {
             let _ = glint_ui_dialogs::about_window(ctx, &mut self.show_about, env!("CARGO_PKG_VERSION"));
         }
         if let Some(path) = self.confirm_save.clone() {
-            let body = format!("{} will be replaced with the edited picture.\nThis cannot be undone.", file_name(&path));
+            let copies = self.lib.as_ref().is_some_and(|view| !view.copies(&path).is_empty());
+            let also = if copies { "\nThe copies of this photo in the albums of the export get the new version too." } else { "" };
+            let body = format!("{} will be replaced with the edited picture.{also}\nThis cannot be undone.", file_name(&path));
             let spec = ConfirmSpec {
                 title: "Replace the original?",
                 body: &body,
@@ -4112,13 +4765,25 @@ impl App {
             }
         }
         if !self.pending_delete.is_empty() {
+            // In a Google Photos library a photo's album copies and the original behind an edited photo go too.
+            let more = self.lib.as_ref().is_some_and(|view| {
+                self.pending_delete.iter().any(|p| !view.copies(p).is_empty() || !view.originals(p).is_empty())
+            });
             let answer = match self.pending_delete.as_slice() {
-                [one] => glint_ui_dialogs::confirm_delete(ctx, &file_name(one), &mut self.dont_ask),
+                [one] if !more => glint_ui_dialogs::confirm_delete(ctx, &file_name(one), &mut self.dont_ask),
                 many => {
-                    let title = format!("Delete {} files?", many.len());
+                    let title = match many {
+                        [one] => format!("Delete {}?", file_name(one)),
+                        _ => format!("Delete {} files?", many.len()),
+                    };
+                    let body = match (many.len(), more) {
+                        (1, _) => "It will be moved to the Recycle Bin, with the copies of this photo in the export's albums.",
+                        (_, true) => "They will be moved to the Recycle Bin, with the copies of these photos in the export's albums.",
+                        (_, false) => "They will be moved to the Recycle Bin.",
+                    };
                     let spec = ConfirmSpec {
                         title: &title,
-                        body: "They will be moved to the Recycle Bin.",
+                        body,
                         confirm_label: "Delete",
                         cancel_label: "Cancel",
                         alt_label: None,
@@ -4294,9 +4959,13 @@ impl eframe::App for App {
 
         let mut cmds = std::mem::take(&mut self.queue);
         self.windows(ctx, &mut cmds);
-        let modal = self.modal_open();
+        // Keys typed into a text box (the library's search) or an open list are not shortcuts. That holds for
+        // the key that ends the typing too: Enter and Escape take the keyboard away from the box before
+        // anything here can ask, so what the last frame saw counts as well.
+        let modal = self.modal_open() || self.typing || ctx.wants_keyboard_input();
         // The panels come first: the gallery takes the arrow keys and Enter before the shortcuts see them.
         self.ui(ctx, dt, &mut cmds);
+        self.typing = ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open());
         if !modal {
             let keyed = self.keymap.triggered(ctx);
             if self.crop.is_some() {
@@ -4318,6 +4987,7 @@ impl eframe::App for App {
 
         self.toasts.show(ctx);
         self.background_badge(ctx);
+        self.first_run_offer(ctx);
         if !cmds.is_empty() {
             ctx.request_repaint();
         }
@@ -4325,6 +4995,7 @@ impl eframe::App for App {
             self.run(ctx, cmd);
         }
         self.sync_full(ctx, now);
+        self.sync_lite(ctx, now);
         self.sync_filter();
         self.track_window(ctx);
         if self.launched_with_file && self.launch[2].is_none() {
@@ -4480,6 +5151,212 @@ mod tests {
                 assert_eq!(apply_edit(&base, &edit, (7, 5)), expected, "{edit:?}");
             }
         }
+    }
+
+    #[test]
+    fn edits_of_a_picture_opened_at_screen_size_are_made_on_the_whole_picture() {
+        let dir = std::env::temp_dir().join(format!("glint-screen-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("photo.png");
+        glint_edit::save(&numbered(400, 300), &path, glint_edit::SaveFormat::Png).unwrap();
+        // On screen is a quarter-size decode, as right after a big photo opens.
+        let opts = DecodeOptions { max_dimension: Some(100), ..Default::default() };
+        let small = glint_decode::decode_file(&path, &opts).unwrap().image;
+        assert_eq!((small.width, small.height), (100, 75));
+        let source = |edit| Source { base: Arc::new(small.clone()), full: (400, 300), path: Some(path.clone()), reduced: true, edit, converted: false };
+        let untouched = source(Edit::default()).with_pixels(|img| Ok(img.clone())).unwrap();
+        assert_eq!(untouched, numbered(400, 300));
+        let crop = Edit { crop: Some([40, 20, 320, 240]), ..Edit::default() };
+        let cut = source(crop).with_pixels(|img| Ok(img.clone())).unwrap();
+        assert_eq!((cut.width, cut.height), (320, 240));
+        assert_eq!(cut.pixel(0, 0), numbered(400, 300).pixel(40, 20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renaming_moves_what_is_known_about_a_picture() {
+        let marks = RefCell::new(HashMap::from([(PathBuf::from("a.jpg"), 3), (PathBuf::from("b.jpg"), 5)]));
+        rekey(&marks, Path::new("a.jpg"), Path::new("c.jpg"));
+        rekey(&marks, Path::new("missing.jpg"), Path::new("d.jpg"));
+        let mut known: Vec<_> = marks.into_inner().into_iter().collect();
+        known.sort();
+        assert_eq!(known, [(PathBuf::from("b.jpg"), 5), (PathBuf::from("c.jpg"), 3)]);
+    }
+
+    #[test]
+    fn big_photos_are_first_decoded_at_the_smallest_size_that_fills_the_picture_area() {
+        assert_eq!(reduced_side((8192, 6144), 2048), Some(2048));
+        assert_eq!(reduced_side((6144, 8192), 1280), Some(2048));
+        // A common 50-megapixel phone size on a 1920-pixel screen: a quarter is enough.
+        assert_eq!(reduced_side((8160, 6120), 1920), Some(2040));
+        assert_eq!(reduced_side((8160, 6120), 2041), Some(4080));
+        // Sizes that do not divide evenly are reduced as well.
+        assert_eq!(reduced_side((6001, 4001), 1400), Some(1500));
+        // Too small to gain, or needed at more than half its size.
+        assert_eq!(reduced_side((4000, 3000), 1024), None);
+        assert_eq!(reduced_side((8192, 6144), 4097), None);
+    }
+
+    fn library_photo(name: &str, album: &str, favorite: bool) -> glint_takeout::Photo {
+        glint_takeout::Photo {
+            path: PathBuf::from(name),
+            size: 1,
+            taken: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            modified: None,
+            albums: vec![album.to_owned()],
+            people: Vec::new(),
+            favorite,
+            description: None,
+            copies: Vec::new(),
+            originals: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn files_that_stayed_keep_their_place_when_others_leave() {
+        let list = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let (before, now) = (list(&["a", "b", "c", "d", "e"]), list(&["a", "c", "e"]));
+        assert_eq!(moved_to(&before, now.iter().map(PathBuf::as_path)), [Some(0), None, Some(1), None, Some(2)]);
+        assert_eq!(moved_to(&before, std::iter::empty()), [None; 5]);
+        assert!(moved_to(&[], now.iter().map(PathBuf::as_path)).is_empty());
+    }
+
+    #[test]
+    fn an_album_copy_is_replaced_whole_or_left_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("glint-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (saved, copy) = (dir.join("saved.jpg"), dir.join("copy.jpg"));
+        std::fs::write(&saved, b"the new version").unwrap();
+        std::fs::write(&copy, b"old").unwrap();
+        // A reader that opened the old copy before the swap still has all of it: the new version arrives
+        // as a different file under the same name, never by writing into the old one.
+        #[cfg(unix)]
+        let old = std::fs::File::open(&copy).unwrap();
+        replace_with_copy(&saved, &copy).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"the new version");
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            let mut still = String::new();
+            (&old).read_to_string(&mut still).unwrap();
+            assert_eq!(still, "old");
+        }
+        // A copy that cannot be made leaves the old file whole and nothing else behind.
+        std::fs::write(&copy, b"old").unwrap();
+        assert!(replace_with_copy(&dir.join("missing.jpg"), &copy).is_err());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"old");
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["copy.jpg", "saved.jpg"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_undone_reject_comes_back_under_its_own_name() {
+        let dir = std::env::temp_dir().join(format!("glint-put-back-{}", std::process::id()));
+        let rejected = dir.join("_Rejected");
+        std::fs::create_dir_all(&rejected).unwrap();
+        // An older reject of the same name made this one land as "(2)".
+        std::fs::write(rejected.join("IMG_4806 (2).jpg"), b"mine").unwrap();
+        let back = put_back(&rejected.join("IMG_4806 (2).jpg"), &dir.join("IMG_4806.jpg")).unwrap();
+        assert_eq!(back, dir.join("IMG_4806.jpg"));
+        assert_eq!(std::fs::read(&back).unwrap(), b"mine");
+        assert!(!rejected.exists(), "the emptied folder goes with the undo");
+        std::fs::create_dir_all(&rejected).unwrap();
+        // A name that was taken meanwhile is never written over.
+        std::fs::write(rejected.join("IMG_4806.jpg"), b"other").unwrap();
+        let second = put_back(&rejected.join("IMG_4806.jpg"), &dir.join("IMG_4806.jpg")).unwrap();
+        assert_ne!(second, dir.join("IMG_4806.jpg"));
+        assert_eq!(std::fs::read(dir.join("IMG_4806.jpg")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&second).unwrap(), b"other");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_points_at_a_renamed_picture_follows_it() {
+        let (mut right_pane, mut other) = (PathBuf::from("p04.jpg"), PathBuf::from("p05.jpg"));
+        repoint(&mut right_pane, Path::new("p04.jpg"), Path::new("keeper.jpg"));
+        repoint(&mut other, Path::new("p04.jpg"), Path::new("keeper.jpg"));
+        assert_eq!((right_pane, other), (PathBuf::from("keeper.jpg"), PathBuf::from("p05.jpg")));
+    }
+
+    #[test]
+    fn the_save_window_offers_the_pictures_own_type_first() {
+        assert_eq!(save_types("jpg")[0].0, "JPEG");
+        assert_eq!(save_types("JPEG")[0].0, "JPEG");
+        assert_eq!(save_types("tif")[0].0, "TIFF");
+        assert_eq!(save_types("png")[0].0, "PNG");
+        // A type Glint cannot write keeps the usual order; nothing is lost either way.
+        assert_eq!(save_types("heic")[0].0, "PNG");
+        assert_eq!(save_types("webp").len(), SaveFormat::all().len());
+    }
+
+    #[test]
+    fn a_library_photo_knows_its_album_copies() {
+        let mut photo = library_photo("a.jpg", "Alps", false);
+        photo.copies = vec![PathBuf::from("Alps/a.jpg")];
+        photo.originals = vec![PathBuf::from("a-original.jpg")];
+        let library = glint_takeout::Library { photos: vec![photo, library_photo("b.jpg", "Sea", false)], ..Default::default() };
+        let mut view = LibraryView::new(library, PathBuf::from("lib"));
+        assert_eq!(view.copies(Path::new("a.jpg")), [PathBuf::from("Alps/a.jpg")]);
+        assert_eq!(view.originals(Path::new("a.jpg")), [PathBuf::from("a-original.jpg")]);
+        assert!(view.copies(Path::new("b.jpg")).is_empty() && view.originals(Path::new("b.jpg")).is_empty());
+        view.rename(Path::new("a.jpg"), Path::new("c.jpg"), vec![PathBuf::from("Alps/c.jpg")]);
+        assert_eq!(view.copies(Path::new("c.jpg")), [PathBuf::from("Alps/c.jpg")]);
+        assert!(view.copies(Path::new("a.jpg")).is_empty());
+        // The renamed photo no longer hides the original; that one is a photo of its own next time.
+        assert!(view.originals(Path::new("c.jpg")).is_empty());
+    }
+
+    #[test]
+    fn a_library_forgets_photos_that_left_and_follows_renames() {
+        let photos = vec![library_photo("a.jpg", "Alps", true), library_photo("b.jpg", "Alps", false), library_photo("c.jpg", "Sea", false)];
+        let library = glint_takeout::Library {
+            albums: vec![("Alps".to_owned(), 2), ("Sea".to_owned(), 1)],
+            photos,
+            ..Default::default()
+        };
+        let mut view = LibraryView::new(library, PathBuf::from("lib"));
+        assert_eq!((view.shown, view.years.clone()), (3, vec![(2023, 3)]));
+
+        view.forget(Path::new("c.jpg"));
+        assert_eq!(view.shown, 2);
+        assert_eq!(view.entries().len(), 2);
+        assert_eq!(view.albums, [("Alps".to_owned(), 1 + 1)]);
+        assert_eq!(view.years, [(2023, 2)]);
+        view.forget(Path::new("not there.jpg"));
+        assert_eq!(view.photos.len(), 2);
+
+        view.filter.favorites = true;
+        view.forget(Path::new("a.jpg"));
+        assert_eq!((view.shown, view.photos.len()), (0, 1));
+
+        // Nothing comes back while its file is still missing; an undo that restores the file lists it again.
+        assert!(!view.bring_back());
+        let dir = std::env::temp_dir().join(format!("glint-library-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kept, back) = (library_photo("b.jpg", "Alps", false), dir.join("back.jpg"));
+        let mut view = LibraryView::new(
+            glint_takeout::Library {
+                albums: vec![("Alps".to_owned(), 1), ("Sea".to_owned(), 1)],
+                photos: vec![kept, glint_takeout::Photo { path: back.clone(), ..library_photo("back.jpg", "Sea", false) }],
+                ..Default::default()
+            },
+            dir.clone(),
+        );
+        view.forget(&back);
+        assert_eq!((view.shown, view.albums.clone()), (1, vec![("Alps".to_owned(), 1)]));
+        std::fs::write(&back, b"x").unwrap();
+        assert!(view.bring_back());
+        assert_eq!((view.shown, view.photos.len(), view.years.clone()), (2, 2, vec![(2023, 2)]));
+        assert!(view.albums.contains(&("Sea".to_owned(), 1)));
+        assert!(!view.bring_back());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        view.filter = LibraryFilter { text: "renamed".to_owned(), ..LibraryFilter::default() };
+        view.rename(Path::new("b.jpg"), Path::new("renamed.jpg"), Vec::new());
+        assert_eq!(view.shown, 1);
+        assert_eq!(view.entries()[0].path, PathBuf::from("renamed.jpg"));
     }
 
     #[test]

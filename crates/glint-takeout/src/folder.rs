@@ -17,6 +17,46 @@ pub fn sidecar_for(media: &Path) -> Option<PathBuf> {
     CACHE.sidecar_for(media)
 }
 
+/// Gives the details file `sidecar` the name that goes with the renamed picture `new`, in its own folder, and
+/// returns where it is now. Without this a renamed picture loses its date, people and place. With `shared`
+/// the file is copied instead of moved, for a details file that another picture still needs (an edited
+/// photo and its original have one between them).
+pub fn rename_sidecar(sidecar: &Path, new: &Path, shared: bool) -> std::io::Result<PathBuf> {
+    let mut name = new.file_name().unwrap_or_default().to_os_string();
+    name.push(".supplemental-metadata.json");
+    let to = sidecar.with_file_name(name);
+    if to.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a details file with that name is already there"));
+    }
+    if shared {
+        fs::copy(sidecar, &to)?;
+    } else {
+        fs::rename(sidecar, &to)?;
+    }
+    Ok(to)
+}
+
+/// Whether two files hold the same bytes. Album copies are found by name, size and date; this is the check
+/// to make before one of them is deleted, moved or renamed as "the same photo".
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let open = |path: &Path| fs::File::open(path).ok().and_then(|file| Some((file.metadata().ok()?.len(), file)));
+    let (Some((len_a, mut a)), Some((len_b, mut b))) = (open(a), open(b)) else { return false };
+    if len_a != len_b {
+        return false;
+    }
+    let (mut left, mut right) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let Ok(n) = a.read(&mut left) else { return false };
+        if n == 0 {
+            return true;
+        }
+        if b.read_exact(&mut right[..n]).is_err() || left[..n] != right[..n] {
+            return false;
+        }
+    }
+}
+
 /// [`sidecar_for`] and [`read_details`]. Folders without any .json cost one directory read, once.
 pub fn details_for(media: &Path) -> Option<Details> {
     read_details(&sidecar_for(media)?).ok()

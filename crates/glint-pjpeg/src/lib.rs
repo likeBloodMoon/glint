@@ -1,14 +1,19 @@
-//! Cuts ordinary baseline JPEGs into horizontal bands that can be decoded independently.
+//! Prepares JPEGs without restart markers for decoding on several threads: [`RowIndex`] cuts baseline files into
+//! horizontal bands, [`progressive_to_baseline`] turns progressive files into baseline ones that can be cut.
 //!
-//! Without restart markers nothing in the file says where an MCU row starts, so every Huffman code has to be
-//! read to find out. That is much less work than decoding, and it can be spread over several threads as well
-//! because Huffman-coded data synchronises itself.
+//! Nothing in a baseline file says where an MCU row starts, so every Huffman code has to be read to find out.
+//! That is much less work than decoding, and it can be spread over several threads as well because
+//! Huffman-coded data synchronises itself.
 
 mod bits;
 mod huffman;
+mod progressive;
+mod scan;
 #[cfg(test)]
 mod tests;
 mod walk;
+
+pub use progressive::progressive_to_baseline;
 
 use bits::{BitWriter, Stuffing, PADDING};
 use huffman::{AcTable, Codes, DcTable};

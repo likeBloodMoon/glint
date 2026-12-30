@@ -73,6 +73,9 @@ fn copies_edits_trash_and_videos() {
     tmp.photo("Alps/a.jpg", b"aaa", 500);
     tmp.photo("Alps/b.jpg", b"different", 401);
     tmp.write("shared_album_comments.json", b"{}");
+    // Rejected pictures sit in a folder of their own and stay out of the library.
+    tmp.write("Alps/_Rejected/blurred.jpg", b"rejected");
+    tmp.write("Fotos von 2023/_Rejected/a.jpg", b"aaa");
 
     let library = read(std::slice::from_ref(&tmp.0));
     assert_eq!(names(&library), ["old.jpg", "b-bearbeitet.jpg", "b.jpg", "a.jpg", "lost.jpg"]);
@@ -80,12 +83,65 @@ fn copies_edits_trash_and_videos() {
     assert_eq!(a.path, tmp.0.join("Fotos von 2023/a.jpg"));
     assert_eq!(a.albums, ["Fotos von 2023", "Alps", "Berge 2023"]);
     assert_eq!((a.size, a.taken), (3, Some(at(500))));
+    // The album copies are not listed, but the photo knows where they are.
+    let mut copies = a.copies.clone();
+    copies.sort();
+    assert_eq!(copies, [tmp.0.join("Alps/a.jpg"), tmp.0.join("Berge 2023/a.jpg")]);
+    assert!(library.photos[4].copies.is_empty());
     assert_eq!(library.photos[1].taken, Some(at(400)));
     assert_eq!(library.photos[4].taken, None);
     assert!(library.photos[4].modified.is_some());
     let albums = [("Fotos von 2022", 1), ("Fotos von 2023", 3), ("Alps", 2), ("Berge 2023", 1)];
     assert_eq!(library.albums, albums.map(|(name, count)| (name.to_owned(), count)));
     assert_eq!((library.videos, library.duplicates), (1, 2));
+}
+
+/// A sidecar with people, a description and the favourite mark.
+fn tagged(title: &str, taken: u64, people: &[&str], description: &str, favorite: bool) -> String {
+    let people: Vec<_> = people.iter().map(|p| format!(r#"{{"name":"{p}"}}"#)).collect();
+    let extra = format!(
+        r#"{{"people":[{}],"description":"{description}","favorited":{favorite},"title"#,
+        people.join(",")
+    );
+    sidecar(title, taken).replacen("{\"title", &extra, 1)
+}
+
+#[test]
+fn people_favourites_and_descriptions() {
+    let tmp = TempDir::new();
+    let photo = |path: &str, bytes: &[u8], json: String| {
+        tmp.write(path, bytes);
+        tmp.write(&format!("{path}.json"), json.as_bytes());
+    };
+    photo("Photos from 2023/a.jpg", b"a", tagged("a.jpg", 1, &["Béla", "Anna", "Béla"], " ", false));
+    photo("Alps/a.jpg", b"a", tagged("a.jpg", 1, &["Cili", "Anna"], "On the lake", true));
+    photo("Beach/a.jpg", b"a", tagged("a.jpg", 1, &[], "Too late", false));
+    photo("Photos from 2023/b.jpg", b"b", tagged("b.jpg", 2, &["Cili", "Anna"], "Edited", true));
+    tmp.write("Photos from 2023/b-edited.jpg", b"better");
+    // The copy without a sidecar comes first and learns from the other one.
+    tmp.write("Photos from 2023/c.jpg", b"c");
+    photo("Alps/c.jpg", b"c", tagged("c.jpg", 3, &["Dora"], "", true));
+    tmp.write("Photos from 2023/lost.jpg", b"lost");
+    let trashed = tagged("gone.jpg", 4, &["Emil"], "", false).replacen('{', "{\"trashed\":true,", 1);
+    photo("Photos from 2023/gone.jpg", b"gone", trashed);
+    photo("Photos from 2023/clip.mp4", b"clip", tagged("clip.mp4", 5, &["Emil"], "", false));
+
+    let library = read(std::slice::from_ref(&tmp.0));
+    assert_eq!(names(&library), ["a.jpg", "b-edited.jpg", "c.jpg", "lost.jpg"]);
+    // An edited photo knows the original it stands in for; the others stand in for nothing.
+    assert_eq!(library.photos[1].originals, [tmp.0.join("Photos from 2023/b.jpg")]);
+    assert!(library.photos[0].originals.is_empty() && library.photos[2].originals.is_empty());
+    let known = |i: usize| {
+        let p = &library.photos[i];
+        (p.people.iter().map(String::as_str).collect::<Vec<_>>(), p.favorite, p.description.as_deref())
+    };
+    assert_eq!(known(0), (vec!["Béla", "Anna", "Cili"], true, Some("On the lake")));
+    assert_eq!(known(1), (vec!["Cili", "Anna"], true, Some("Edited")));
+    assert_eq!(known(2), (vec!["Dora"], true, None));
+    assert_eq!(known(3), (vec![], false, None));
+    assert_eq!(library.photos[2].taken, Some(at(3)));
+    let people = [("Anna", 2), ("Cili", 2), ("Béla", 1), ("Dora", 1)];
+    assert_eq!(library.people, people.map(|(name, count)| (name.to_owned(), count)));
 }
 
 #[test]

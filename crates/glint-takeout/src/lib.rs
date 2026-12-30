@@ -13,7 +13,7 @@ mod tests;
 mod work;
 
 pub use details::{read_details, Details};
-pub use folder::{details_for, sidecar_for};
+pub use folder::{details_for, rename_sidecar, same_file, sidecar_for};
 pub use import::{import, is_export_zip, plan_import, sibling_parts, ImportPlan, ImportProgress, ImportReport};
 pub use library::{scan, Library, Photo};
 pub use matcher::{match_sidecars, Match};

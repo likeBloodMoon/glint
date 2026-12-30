@@ -99,7 +99,7 @@ impl BitWriter {
     }
 
     /// Appends the low `len` bits of `value`, whose other bits are zero; up to 32.
-    #[inline]
+    #[inline(always)]
     pub fn put(&mut self, value: u32, len: u32) {
         self.pending = self.pending << len | u64::from(value);
         self.count += len;
@@ -110,17 +110,11 @@ impl BitWriter {
             if inverse.wrapping_sub(0x0101_0101) & word & 0x8080_8080 == 0 {
                 self.out.extend_from_slice(&word.to_be_bytes());
             } else {
-                word.to_be_bytes().into_iter().for_each(|b| self.byte(b));
+                stuffed(&mut self.out, word);
             }
         }
     }
 
-    fn byte(&mut self, byte: u8) {
-        self.out.push(byte);
-        if byte == 0xff {
-            self.out.push(0);
-        }
-    }
 
     /// Appends the bits `from..to` of `data`. `None` if they are not all there.
     pub fn copy(&mut self, data: &[u8], mut from: usize, to: usize) -> Option<()> {
@@ -141,8 +135,22 @@ impl BitWriter {
         self.put((1 << fill) - 1, fill);
         while self.count > 0 {
             self.count -= 8;
-            self.byte((self.pending >> self.count) as u8);
+            push(&mut self.out, (self.pending >> self.count) as u8);
         }
         self.out
+    }
+}
+
+/// Kept apart from [`BitWriter`] so that its other fields can stay in registers.
+#[cold]
+#[inline(never)]
+fn stuffed(out: &mut Vec<u8>, word: u32) {
+    word.to_be_bytes().into_iter().for_each(|b| push(out, b));
+}
+
+fn push(out: &mut Vec<u8>, byte: u8) {
+    out.push(byte);
+    if byte == 0xff {
+        out.push(0);
     }
 }

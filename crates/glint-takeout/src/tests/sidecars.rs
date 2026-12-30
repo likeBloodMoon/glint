@@ -1,4 +1,5 @@
 use super::{at, sidecar, Random, TempDir};
+use std::fs;
 use crate::details::parse;
 use crate::{details_for, read_details, sidecar_for, Details};
 
@@ -122,4 +123,54 @@ fn found_on_disk() {
     assert!(read_details(&json).is_err());
     assert_eq!(details_for(&other), None);
     assert!(read_details(&tmp.0).is_err());
+}
+
+#[test]
+fn a_renamed_picture_keeps_its_details() {
+    let dir = TempDir::new();
+    dir.photo("Photos from 2024/IMG_0001.jpg", b"one", 1_700_000_000);
+    let old = dir.0.join("Photos from 2024/IMG_0001.jpg");
+    // An export cuts long names short; the renamed picture gets a full one.
+    let cut = dir.write("Photos from 2024/IMG_0002.jpg.supplemental-metad.json", sidecar("IMG_0002.jpg", 1_600_000_000).as_bytes());
+    let second = dir.write("Photos from 2024/IMG_0002.jpg", b"two");
+
+    for (picture, sidecar, new_name) in [
+        (old, None, "lavender.jpg"),
+        (second, Some(cut), "a much longer name than the export would ever keep whole.jpg"),
+    ] {
+        let found = crate::sidecar_for(&picture).expect("has a details file");
+        assert!(sidecar.is_none_or(|s| s == found));
+        let before = crate::read_details(&found).unwrap();
+        let renamed = picture.with_file_name(new_name);
+        fs::rename(&picture, &renamed).unwrap();
+        let now = crate::rename_sidecar(&found, &renamed, false).unwrap();
+        assert!(!found.exists());
+        assert_eq!(crate::sidecar_for(&renamed), Some(now.clone()), "{new_name}");
+        assert_eq!(crate::read_details(&now).unwrap(), before);
+        // A second details file is never written over.
+        fs::write(&found, b"{}").unwrap();
+        assert!(crate::rename_sidecar(&found, &renamed, false).is_err());
+        assert!(found.exists() && now.exists());
+        fs::remove_file(&found).unwrap();
+    }
+}
+
+#[test]
+fn a_shared_details_file_is_copied_and_only_equal_files_are_the_same() {
+    let dir = TempDir::new();
+    let shared = dir.write("Photos from 2024/IMG_7.jpg.supplemental-metadata.json", sidecar("IMG_7.jpg", 1_600_000_000).as_bytes());
+    let renamed = dir.write("Photos from 2024/aurora.jpg", b"edited");
+    let now = crate::rename_sidecar(&shared, &renamed, true).unwrap();
+    assert!(shared.exists() && now.exists());
+    assert_eq!(crate::read_details(&now).unwrap(), crate::read_details(&shared).unwrap());
+
+    // Two scans of the same size are not the same picture; a copy is.
+    let big = |fill: u8| vec![fill; 200_000];
+    let (red, blue, copy) = (dir.write("Trip A/scan.bmp", &big(1)), dir.write("Trip B/scan.bmp", &big(2)), dir.write("Trip C/scan.bmp", &big(1)));
+    let mut late = big(1);
+    late[199_999] = 9;
+    let differs_at_the_end = dir.write("Trip D/scan.bmp", &late);
+    assert!(crate::same_file(&red, &copy) && crate::same_file(&red, &red));
+    assert!(!crate::same_file(&red, &blue) && !crate::same_file(&red, &differs_at_the_end));
+    assert!(!crate::same_file(&red, &dir.0.join("missing.bmp")));
 }
