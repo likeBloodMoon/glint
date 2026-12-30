@@ -31,4 +31,12 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" glint-windows.zip glint-windows.zip.sha256 --title "Glint ${{ github.ref_name }}" --generate-notes
+        run: |
+          # Notes written for this version are used when they exist; otherwise GitHub lists the changes.
+          $notes = "docs/releases/${{ github.ref_name }}.md"
+          $title = "Glint " + "${{ github.ref_name }}".TrimStart("v")
+          if (Test-Path $notes) {
+            gh release create "${{ github.ref_name }}" glint-windows.zip glint-windows.zip.sha256 --title $title --notes-file $notes
+          } else {
+            gh release create "${{ github.ref_name }}" glint-windows.zip glint-windows.zip.sha256 --title $title --generate-notes
+          }
