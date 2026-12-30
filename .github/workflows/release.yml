@@ -1,5 +1,6 @@
 # Builds Glint on a real Windows machine and attaches the zip to a GitHub release.
-# Runs when a version tag is pushed:  git tag v0.6.0 && git push origin v0.6.0
+# Runs when a version tag appears: push one (git tag v0.6.0 && git push origin v0.6.0), or publish a
+# release with a new tag on GitHub, in which case the zip is added to that release.
 name: Release
 
 on:
@@ -35,7 +36,11 @@ jobs:
           # Notes written for this version are used when they exist; otherwise GitHub lists the changes.
           $notes = "docs/releases/${{ github.ref_name }}.md"
           $title = "Glint " + "${{ github.ref_name }}".TrimStart("v")
-          if (Test-Path $notes) {
+          gh release view "${{ github.ref_name }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # The release was written by hand on GitHub, which made the tag: the files are added to it.
+            gh release upload "${{ github.ref_name }}" glint-windows.zip glint-windows.zip.sha256 --clobber
+          } elseif (Test-Path $notes) {
             gh release create "${{ github.ref_name }}" glint-windows.zip glint-windows.zip.sha256 --title $title --notes-file $notes
           } else {
             gh release create "${{ github.ref_name }}" glint-windows.zip glint-windows.zip.sha256 --title $title --generate-notes
