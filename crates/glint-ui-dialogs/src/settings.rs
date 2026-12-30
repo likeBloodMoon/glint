@@ -128,6 +128,10 @@ fn sections(ui: &mut Ui, s: &mut Settings, registered: bool, out: &mut SettingsR
         row(ui, "Window", |ui| ui.checkbox(&mut s.remember_window, "Remember window size"));
     });
     section(ui, "Performance", |ui| {
+        row(ui, "Start-up", |ui| {
+            ui.checkbox(&mut s.fast_first_frame, "Show the picture before the rest is ready")
+                .on_hover_text("The picture you open appears in a plain window at once; the toolbar and the rest follow a moment later.")
+        });
         row(ui, "Image cache", |ui| {
             ui.checkbox(&mut s.cache_auto, "Automatic");
             ui.add_enabled(

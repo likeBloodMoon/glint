@@ -150,10 +150,18 @@ pub fn sanitize(settings: &mut Settings) {
         s.default_zoom = ZoomMode::Fit;
     }
     s.window = s.window.and_then(sane_window);
+    s.first_frame = s.first_frame.filter(sane_layout);
 
     let mut seen = HashSet::with_capacity(s.recent.len());
     s.recent.retain(|p| seen.insert(p.clone()));
     s.recent.truncate(MAX_RECENT);
+}
+
+/// A window between 200 and 32767 pixels a side, with borders around the picture area that fit a screen.
+fn sane_layout(f: &glint_core::FirstFrame) -> bool {
+    let [left, top, right, bottom] = f.window.map(i64::from);
+    let side = |length: i64| (200..=MAX_WINDOW as i64).contains(&length);
+    side(right - left) && side(bottom - top) && f.insets.iter().chain([&f.filmstrip]).all(|inset| (0..=4096).contains(inset))
 }
 
 fn sane_window(w: WindowState) -> Option<WindowState> {
@@ -174,6 +182,59 @@ mod tests {
 
     fn window(x: f32, y: f32, width: f32, height: f32) -> WindowState {
         WindowState { x, y, width, height, maximized: true }
+    }
+
+    fn layout() -> glint_core::FirstFrame {
+        glint_core::FirstFrame {
+            window: [100, 80, 1500, 980],
+            insets: [0, 44, 0, 0],
+            filmstrip: 96,
+            canvas_rgb: [18, 18, 20],
+            panel_rgb: [30, 30, 34],
+        }
+    }
+
+    #[test]
+    fn the_remembered_layout_survives_a_save_and_a_load() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.json");
+        let s = Settings { first_frame: Some(layout()), fast_first_frame: false, ..Settings::default() };
+        save_to(&s, &path).unwrap();
+        let back = load_from(&path);
+        assert_eq!(back.first_frame, Some(layout()));
+        assert!(!back.fast_first_frame);
+    }
+
+    #[test]
+    fn settings_from_before_the_layout_was_remembered_still_load() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"jpeg_quality": 80}"#).unwrap();
+        let back = load_from(&path);
+        assert_eq!(back.jpeg_quality, 80);
+        assert_eq!(back.first_frame, None);
+        assert!(back.fast_first_frame);
+    }
+
+    #[test]
+    fn a_remembered_layout_that_makes_no_sense_is_forgotten() {
+        let broken = [
+            glint_core::FirstFrame { window: [500, 80, 400, 980], ..layout() },
+            glint_core::FirstFrame { window: [100, 80, 1500, 90], ..layout() },
+            glint_core::FirstFrame { window: [100, 80, 900_000, 980], ..layout() },
+            glint_core::FirstFrame { insets: [0, -3, 0, 96], ..layout() },
+            glint_core::FirstFrame { insets: [0, 44, 0, 60_000], ..layout() },
+            glint_core::FirstFrame { filmstrip: -1, ..layout() },
+            glint_core::FirstFrame { filmstrip: 60_000, ..layout() },
+        ];
+        for layout in broken {
+            let mut s = Settings { first_frame: Some(layout), ..Settings::default() };
+            sanitize(&mut s);
+            assert_eq!(s.first_frame, None, "{layout:?}");
+        }
+        let mut s = Settings { first_frame: Some(layout()), ..Settings::default() };
+        sanitize(&mut s);
+        assert_eq!(s.first_frame, Some(layout()));
     }
 
     #[test]

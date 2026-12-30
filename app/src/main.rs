@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod first;
 mod icon;
 mod native;
 
@@ -11,6 +12,7 @@ use native::message;
 
 fn main() -> eframe::Result<()> {
     native::mark_main_started();
+    native::mark(native::Stage::Main);
     // File names that are not valid Unicode cannot go through the string parser: keep them as raw paths.
     let (text, raw): (Vec<_>, Vec<_>) = std::env::args_os().skip(1).partition(|a| a.to_str().is_some());
     let argv = text.into_iter().map(|a| a.to_string_lossy().into_owned());
@@ -48,6 +50,15 @@ fn main() -> eframe::Result<()> {
     // Start decoding the picture we were launched with now: creating the window takes longer than that.
     let early = app::Early::start(&args);
     let settings = glint_settings::load();
+    // The picture goes up in a plain window of its own while the real one is being made.
+    match &early {
+        Some(early) => drop(first::open(&settings, args.fullscreen, early.path(), &early.title())),
+        None => first::skip(),
+    }
+    // For looking at the first-frame window on its own: hold the real window back for that many milliseconds.
+    if let Some(ms) = std::env::var("GLINT_TEST_HOLD_FIRST").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Glint")
         .with_app_id("glint")

@@ -14,5 +14,9 @@ Make it the app for your pictures: say yes to the question on the first start, o
 "Make Glint the default photo viewer" in the command palette. No admin rights needed.
 Portable mode: put an empty file named glint.portable next to glint.exe; settings and thumbnails
 then stay in a GlintData folder beside it and nothing is written anywhere else.
-Measure the launch time on your PC (20 warm launches, median):
+Fast start: the picture you open is drawn at once in a plain window, and the toolbar and the rest take its
+place a moment later. It copies the window of your last session, so it starts with the second launch.
+Switch it off in Settings > Performance if you ever see the picture jump or blink at the start.
+Measure the launch time on your PC (20 warm launches, median, and where the time goes):
     powershell -ExecutionPolicy Bypass -File bench.ps1 -Image C:\path\to\photo.jpg
+    add -NoFirstFrame to measure without the fast start

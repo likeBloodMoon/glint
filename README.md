@@ -28,10 +28,16 @@ Glint opens the picture you double-clicked and gets out of the way. The next pic
 when you press the arrow key, RAW files browse as fast as JPEGs, and everything a photo folder needs
 (cull, compare, crop, rotate, rate, move) is one key away.
 
-> Working title, version 0.6. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
+> Working title, version 0.7. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
 
 ## Why it is fast
 
+- **The picture is on screen before the user interface.** Starting a window with graphics-card drawing
+  takes a few hundred milliseconds on any PC, most of it spent waiting for the graphics driver; decoding
+  the picture takes a fraction of that. So Glint first draws the picture in a plain window that stands
+  exactly where the real one is about to appear, with the same bars around the picture, and the real
+  window takes its place once it has drawn the same picture itself. (Settings > Performance turns this
+  off.)
 - **Decoding starts before the window exists.** The file named on the command line is being decoded while
   Windows is still creating the window.
 - **Something is on screen at once.** The camera's embedded preview is shown within a few milliseconds and
@@ -76,6 +82,10 @@ publish), use the script in [`tools/bench.ps1`](tools/bench.ps1):
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\bench.ps1 -Image C:\Photos\IMG_0001.jpg -Exe .\glint.exe
 ```
+
+It prints the time from the creation of the process to the photo on screen, and where that time went:
+program loaded, first-frame window up, photo drawn, graphics ready, first frame of the real window. Add
+`-NoFirstFrame` to measure without the plain first window, which is how Glint started up to 0.6.
 
 ## What it does
 
@@ -231,8 +241,8 @@ version info and manifest.
 
 ## Roadmap
 
-- A first frame painted before the graphics card is ready, and a launch and browsing benchmark against
-  other viewers that anyone can re-run
+- A launch and browsing benchmark against other viewers that anyone can re-run, and a start that
+  does not wait for the graphics driver at all
 - HDR display and gain-map JPEGs, monitor colour profiles
 - Fax Group 3 TIFF pages, RAR archives, a print layout of Glint's own
 - Tiled display for pictures larger than the GPU's texture limit
@@ -258,11 +268,24 @@ Progressive JPEGs are checked the same way (every sampling layout, restart inter
 the gain should be larger, but the last pass of a progressive file cannot be split, so expect about twice
 as fast, not six times. That is a projection until someone measures it.
 
-The tests themselves are tested: 33 deliberate defects were planted one at a time in the decoders, the
-loading order, lossless saving, Google Photos matching and the app's own rules. The test suite caught 31
-and an end-to-end check that crops and saves through the real window caught the other 2. That says the checks notice those mistakes, not that no others exist. One check did stay green
+Launching was measured on a Ryzen 5 3600X with version 0.6 (median of 20 warm launches, counted from the
+creation of the process): 350 ms to the photo on screen for 12, 24 and 50 megapixels alike, of which
+decoding took 35 to 61 ms. The rest was the window and the graphics starting up, which is what the
+first-frame window of 0.7 is for. That window has so far been run under Wine only. Filmed there at 30
+frames a second (from a full folder, from a folder with a single picture, maximized, with the window's
+place not remembered, with a rotated photo), the photo appears in the plain window, the real window lands
+within a pixel of the same place, and no frame in between is without the photo. Pictures the plain window cannot show
+the way the viewer will (see-through ones, a start-up zoom that reaches past the picture area) are left
+to the viewer. How it looks and what it gains on real Windows has not been measured yet; the two windows
+also scale the picture slightly differently, so its texture can change a little when they swap.
+
+The tests themselves are tested: 55 deliberate defects were planted one at a time in the decoders, the
+loading order, lossless saving, Google Photos matching, the app's own rules and the first-frame window.
+The test suite caught 53 and an end-to-end check that crops and saves through the real window caught the
+other 2. That says the checks notice those mistakes, not that no others exist. One check did stay green
 with a defect in place (it saved after the full-size picture had arrived, so it never tested the reduced
-one); it was rewritten until it failed.
+one); it was rewritten until it failed. Two tests of the first-frame window each let one defect through
+at first and were tightened until they did not.
 
 Before 0.6 the app went through three separate end-to-end review passes, each starting from scratch
 with no knowledge of how the code was written. The first found a crash when renaming a picture that had been on screen, which
@@ -296,7 +319,8 @@ sidecar naming variant known, split albums, duplicates, edited copies), not yet 
 from a real account. If yours trips it up, an issue with the folder listing (names only) is enough to
 fix it.
 
-Not yet tested on real Windows hardware: launch times (use the benchmark above), HEIC / AVIF / RAW
+Not yet tested on real Windows hardware: the first-frame window and launch times of 0.7 (use the
+benchmark above), HEIC / AVIF / RAW
 development through Windows codecs, the Recycle Bin, printing, the first-run offer to become the default
 viewer, HiDPI scaling and multi-monitor window placement.
 

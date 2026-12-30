@@ -13,6 +13,7 @@ use egui::{TextureFilter, TextureHandle, TextureOptions, TextureWrapMode};
 
 use glint_anim::{Animation, Player};
 use glint_cache::LruCache;
+use crate::native::Stage;
 use glint_core::{Adjustments, Command, ImageData, ImageFormat, Rotation, Settings, ThemeMode, View, WindowState, ZoomMode};
 use glint_decode::DecodeOptions;
 use glint_edit::SaveFormat;
@@ -90,6 +91,13 @@ struct Preview {
     size: [u32; 2],
 }
 
+/// Column names of the launch benchmark file; the stage columns follow `native::STAGES`.
+const BENCH_HEADER: &str = "file,width,height,window_ms,preview_ms,picture_ms,decode_ms,main_ms,first_window_ms,first_photo_ms,first_shown_ms,graphics_ms,ready_ms,frame1_ms,listed_ms,frame2_ms\n";
+
+/// How long the first frame waits for the picture the app was launched with when the first-frame window is
+/// showing it already. The picture is sent right after it is drawn there, so this is a safety net.
+const HANDOVER_WAIT: Duration = Duration::from_millis(200);
+
 /// The file named on the command line starts decoding before the window exists.
 pub struct Early {
     path: PathBuf,
@@ -114,9 +122,25 @@ impl Early {
                 full_job(&file, 16384, sides, &meta, None, true)
             })
             .unwrap_or_else(|_| Job::Failed("the decoder crashed on this file".to_owned()));
+            if let Job::Full(full) = &job {
+                // The picture can be on screen before the user interface exists.
+                if !full.animated {
+                    let (w, h) = full.original_size;
+                    crate::first::offer([w, h], full.fit.as_ref().unwrap_or(&full.color), full.image.is_none());
+                }
+            }
             let _ = tx.send((job, started.elapsed().as_secs_f32() * 1000.0));
         });
         Some(Self { path, rx })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The window title this picture will get.
+    pub fn title(&self) -> String {
+        format!("{} - Glint", file_name(&self.path))
     }
 }
 
@@ -1428,6 +1452,16 @@ pub struct App {
     /// Milliseconds after launch at which the window, a first preview and the full picture were on screen.
     launch: [Option<f32>; 3],
     launch_pending: [bool; 2],
+    /// Frames begun so far.
+    frame_no: u64,
+    /// The real window's handle (Windows only).
+    window: Option<isize>,
+    /// A first-frame window is showing the picture until this window has drawn it too.
+    handover: bool,
+    /// Where the picture area was laid out this frame, when the plain picture view was shown.
+    canvas_rect: Option<egui::Rect>,
+    /// The filmstrip was shown this frame.
+    strip_shown: bool,
     /// `GLINT_BENCH=<file>`: append the launch times to that file and quit.
     bench: Option<PathBuf>,
     /// The convert dialog with the files it is about.
@@ -1457,9 +1491,23 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, args: glint_cli::Args, settings: Settings, early: Option<Early>) -> Self {
+        crate::native::mark(Stage::Graphics);
         let ctx = cc.egui_ctx.clone();
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         glint_ui_theme::apply(&ctx, settings.theme);
+        let window = crate::native::window_of(cc);
+        // A first-frame window is showing the picture already: this window, still hidden, moves to the very
+        // same place and will appear over it without the usual fade.
+        let handover = match (window, crate::first::rect()) {
+            (Some(window), Some(rect)) => {
+                if !(settings.remember_window && settings.window.is_some_and(|w| w.maximized)) {
+                    crate::native::place_window(window, rect);
+                }
+                crate::native::animate_window(window, false);
+                true
+            }
+            _ => false,
+        };
 
         let (keymap, warnings) = Keymap::with_overrides(&settings.keybindings);
         let (preview_tx, preview_rx) = mpsc::channel();
@@ -1603,6 +1651,11 @@ impl App {
             archives: HashMap::new(),
             launch: [None; 3],
             launch_pending: [false; 2],
+            frame_no: 0,
+            window,
+            handover,
+            canvas_rect: None,
+            strip_shown: false,
             bench: std::env::var_os("GLINT_BENCH").map(PathBuf::from),
             batch: None,
             batch_last: None,
@@ -1628,6 +1681,7 @@ impl App {
         if args.slideshow.is_some() {
             app.queue.push(Command::ToggleSlideshow);
         }
+        crate::native::mark(Stage::Ready);
         app
     }
 
@@ -2624,7 +2678,19 @@ impl App {
 
     fn poll_loader(&mut self, ctx: &egui::Context) {
         if let Some(early) = &self.early {
-            match early.rx.try_recv() {
+            // While the first-frame window shows the picture, this window's first frame must show it too, or
+            // the picture would blink when the windows change places. It is on its way: it was drawn there
+            // just before it was sent here. A picture that is not on show there yet is no longer drawn there,
+            // and this window goes on as usual, with the preview and the loading bar.
+            let got = if self.handover && self.frame_no == 1 && crate::first::settle() {
+                early.rx.recv_timeout(HANDOVER_WAIT).map_err(|e| match e {
+                    mpsc::RecvTimeoutError::Timeout => mpsc::TryRecvError::Empty,
+                    mpsc::RecvTimeoutError::Disconnected => mpsc::TryRecvError::Disconnected,
+                })
+            } else {
+                early.rx.try_recv()
+            };
+            match got {
                 Ok((job, ms)) => {
                     let path = self.listing.index_of(&early.path).and_then(|i| self.listing.get(i)).map(|e| e.path.clone());
                     self.early = None;
@@ -3254,6 +3320,37 @@ impl App {
         };
         if self.settings.window != Some(state) {
             self.settings.window = Some(state);
+            self.mark_dirty(ctx);
+        }
+    }
+
+    /// Remember where the window stands and where the picture area is inside it, for the next launch's first
+    /// frame. Only the plain picture view counts: that is what a launch opens.
+    fn track_layout(&mut self, ctx: &egui::Context) {
+        let strip_shown = std::mem::take(&mut self.strip_shown);
+        let (Some(window), Some(canvas)) = (self.window, self.canvas_rect.take()) else { return };
+        if self.fullscreen || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            return;
+        }
+        let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
+        // A chequered background is not something the first frame draws.
+        let layout = glint_ui_theme::canvas_color(self.settings.background, self.dark).and_then(|canvas_color| {
+            // The filmstrip is kept apart from the other bars: a picture alone in its folder has none.
+            let filmstrip = (Filmstrip::height(self.settings.thumb_size as f32) * ctx.pixels_per_point()).round() as i32;
+            let mut insets = crate::first::insets_px(ctx.screen_rect(), canvas, ctx.pixels_per_point());
+            if strip_shown {
+                insets[3] = (insets[3] - filmstrip).max(0);
+            }
+            Some(glint_core::FirstFrame {
+                window: crate::native::restored_rect(window)?,
+                insets,
+                filmstrip,
+                canvas_rgb: rgb(canvas_color),
+                panel_rgb: rgb(ctx.style().visuals.panel_fill),
+            })
+        });
+        if self.settings.first_frame != layout {
+            self.settings.first_frame = layout;
             self.mark_dirty(ctx);
         }
     }
@@ -4221,6 +4318,7 @@ impl App {
         let cropping = self.crop.is_some();
         if self.settings.show_filmstrip && !fullscreen && !cropping && self.listing.len() > 1 {
             let size = self.settings.thumb_size as f32;
+            self.strip_shown = true;
             self.shared.thumb_need.store((size * ctx.pixels_per_point() * 1.1) as u32, Ordering::Relaxed);
             let (listing, thumbs, index) = (&self.listing, &self.thumbs, self.index);
             let filmstrip = &mut self.filmstrip;
@@ -4275,7 +4373,8 @@ impl App {
                 if let Some(mark) = mark.filter(|m| m.rating > 0) {
                     rows.insert(0, ("Rating".to_owned(), "\u{2605}".repeat(mark.rating as usize)));
                 }
-                if let (Some(ms), true) = (self.launch[2], self.first_shown.as_deref() == cur.path.as_deref()) {
+                let photo_ms = crate::native::marked(Stage::FirstShown).or(self.launch[2]);
+                if let (Some(ms), true) = (photo_ms, self.first_shown.as_deref() == cur.path.as_deref()) {
                     rows.push(("On screen".to_owned(), format!("{ms:.0} ms after launch")));
                 }
                 let data = glint_ui_infopanel::InfoData {
@@ -4395,6 +4494,9 @@ impl App {
             })
             .inner;
         cmds.extend(resp.commands);
+        if self.crop.is_none() && !self.show_adjust {
+            self.canvas_rect = Some(resp.rect);
+        }
         self.hovered = resp.hovered_pixel.filter(|_| !previewing);
         // Decodes from now on make their display copy for a picture area of this size.
         let vp = self.canvas.viewport();
@@ -4498,14 +4600,15 @@ impl App {
         let name = cur.map_or_else(String::new, |c| c.name.replace(',', "_"));
         let [w, h] = cur.map_or([0, 0], |c| c.size());
         let ms = |v: Option<f32>| v.map_or_else(String::new, |v| format!("{v:.1}"));
+        let stages: String = crate::native::STAGES.iter().map(|&stage| format!(",{}", ms(crate::native::marked(stage)))).collect();
         let line = format!(
-            "{name},{w},{h},{},{},{},{:.1}\n",
+            "{name},{w},{h},{},{},{},{:.1}{stages}\n",
             ms(self.launch[0]),
             ms(self.launch[1]),
             ms(self.launch[2]),
             cur.map_or(0.0, |c| c.slot.decode_ms)
         );
-        let header = if file.exists() { "" } else { "file,width,height,window_ms,preview_ms,picture_ms,decode_ms\n" };
+        let header = if file.exists() { "" } else { BENCH_HEADER };
         use std::io::Write;
         let written = std::fs::OpenOptions::new()
             .create(true)
@@ -4912,6 +5015,22 @@ impl eframe::App for App {
         self.shared.max_side.store(ctx.input(|i| i.max_texture_side).clamp(2048, 16384) as u32, Ordering::Relaxed);
         // A frame that drew something is on screen by the time the next one starts.
         let since_launch = crate::native::since_launch_ms();
+        self.frame_no += 1;
+        match self.frame_no {
+            1 => crate::native::mark(Stage::Frame1),
+            2 => {
+                crate::native::mark(Stage::Frame2);
+                // This window's first frame is on screen: the first-frame window can go, and this one may
+                // animate again when it is minimized or closed.
+                if std::mem::take(&mut self.handover) {
+                    crate::first::close();
+                    if let Some(window) = self.window {
+                        crate::native::animate_window(window, true);
+                    }
+                }
+            }
+            _ => {}
+        }
         self.launch[0].get_or_insert(since_launch);
         if std::mem::take(&mut self.launch_pending[0]) {
             self.launch[1].get_or_insert(since_launch);
@@ -4947,6 +5066,9 @@ impl eframe::App for App {
             Some(glint_cli::Start::File(p) | glint_cli::Start::Folder(p)) => self.open_path(ctx, &p),
             Some(glint_cli::Start::Files(paths)) => self.open_files(ctx, &paths),
             Some(glint_cli::Start::Nothing) | None => {}
+        }
+        if self.frame_no == 1 {
+            crate::native::mark(Stage::Listed);
         }
 
         self.poll_loader(ctx);
@@ -4998,6 +5120,7 @@ impl eframe::App for App {
         self.sync_lite(ctx, now);
         self.sync_filter();
         self.track_window(ctx);
+        self.track_layout(ctx);
         if self.launched_with_file && self.launch[2].is_none() {
             if self.launch[1].is_none() && (self.current.is_some() || self.preview.is_some()) {
                 self.launch_pending[0] = true;

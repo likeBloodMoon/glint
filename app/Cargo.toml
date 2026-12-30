@@ -56,7 +56,8 @@ embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
 rfd.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
 
 # Linux build exists only to smoke-test the UI under a virtual display.
 [target.'cfg(not(windows))'.dependencies]

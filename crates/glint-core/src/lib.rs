@@ -560,6 +560,24 @@ pub struct WindowState {
     pub maximized: bool,
 }
 
+/// Where the last session's window stood and how its inside was laid out, in screen pixels. The next launch
+/// uses it to put the picture on screen before the user interface is ready.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FirstFrame {
+    /// The window's outer rectangle when not maximized: left, top, right, bottom.
+    pub window: [i32; 4],
+    /// What surrounds the picture area inside the window (toolbar, panels): left, top, right, bottom. The
+    /// filmstrip is not counted: whether there is one depends on the folder that is opened.
+    pub insets: [i32; 4],
+    /// Height the filmstrip takes below the picture area when it is shown.
+    #[serde(default)]
+    pub filmstrip: i32,
+    /// Colour behind the picture.
+    pub canvas_rgb: [u8; 3],
+    /// Colour of the bars around the picture area.
+    pub panel_rgb: [u8; 3],
+}
+
 /// Everything persisted between runs. Unknown or missing fields fall back to defaults.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -600,6 +618,9 @@ pub struct Settings {
     pub offered_default: bool,
     pub remember_window: bool,
     pub window: Option<WindowState>,
+    /// Show the picture in a plain window of its own while the user interface starts up behind it.
+    pub fast_first_frame: bool,
+    pub first_frame: Option<FirstFrame>,
     pub recent: Vec<PathBuf>,
     /// Command id -> chords like "Ctrl+Shift+S". Overrides the default binding for that command.
     pub keybindings: BTreeMap<String, Vec<String>>,
@@ -636,6 +657,8 @@ impl Default for Settings {
             offered_default: false,
             remember_window: true,
             window: None,
+            fast_first_frame: true,
+            first_frame: None,
             recent: Vec::new(),
             keybindings: BTreeMap::new(),
         }
