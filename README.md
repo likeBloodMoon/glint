@@ -36,8 +36,9 @@ when you press the arrow key, RAW files browse as fast as JPEGs, and everything 
   takes a few hundred milliseconds on any PC, most of it spent waiting for the graphics driver; decoding
   the picture takes a fraction of that. So Glint first draws the picture in a plain window that stands
   exactly where the real one is about to appear, with the same bars around the picture, and the real
-  window takes its place once it has drawn the same picture itself. (Settings > Performance turns this
-  off.)
+  window takes its place once it has drawn the same picture itself. Measured on a Ryzen 5 3600X: the
+  photo is on screen 70 to 99 ms after launch instead of about 340 to 350 ms. (Settings > Performance
+  turns this off.)
 - **Decoding starts before the window exists.** The file named on the command line is being decoded while
   Windows is still creating the window.
 - **Something is on screen at once.** The camera's embedded preview is shown within a few milliseconds and
@@ -268,16 +269,27 @@ Progressive JPEGs are checked the same way (every sampling layout, restart inter
 the gain should be larger, but the last pass of a progressive file cannot be split, so expect about twice
 as fast, not six times. That is a projection until someone measures it.
 
-Launching was measured on a Ryzen 5 3600X with version 0.6 (median of 20 warm launches, counted from the
-creation of the process): 350 ms to the photo on screen for 12, 24 and 50 megapixels alike, of which
-decoding took 35 to 61 ms. The rest was the window and the graphics starting up, which is what the
-first-frame window of 0.7 is for. That window has so far been run under Wine only. Filmed there at 30
-frames a second (from a full folder, from a folder with a single picture, maximized, with the window's
-place not remembered, with a rotated photo), the photo appears in the plain window, the real window lands
-within a pixel of the same place, and no frame in between is without the photo. Pictures the plain window cannot show
-the way the viewer will (see-through ones, a start-up zoom that reaches past the picture area) are left
-to the viewer. How it looks and what it gains on real Windows has not been measured yet; the two windows
-also scale the picture slightly differently, so its texture can change a little when they swap.
+Launching was measured on a Ryzen 5 3600X with the released 0.7.0 build (median of 20 warm launches,
+counted from the creation of the process, with a browser, a chat app and a music player running):
+
+| Photo | Fast start on | Fast start off | Decoding alone |
+|---|---|---|---|
+| 12 megapixels | 70 ms | 343 ms | 43 ms |
+| 24 megapixels | 82 ms | 354 ms | 54 ms |
+| 50 megapixels | 99 ms | 339 ms | 68 ms |
+
+"Fast start off" is how Glint started up to 0.6: the photo waits for the window and the graphics. With
+the fast start on, the program is loaded after 9 ms, the plain window is up after 59 to 85 ms and the photo
+is in it 7 to 10 ms later; the real window follows at about 300 ms. The plain window itself is now the
+slowest step.
+
+How the swap between the two windows looks has been checked on film under Wine only (from a full folder,
+from a folder with a single picture, maximized, with the window's place not remembered, with a rotated
+photo): at 30 frames a second the real window lands within a pixel of the same place and no frame in
+between is without the photo. On real Windows it has been timed but not yet looked at closely, with
+several screens or display scaling least of all. Pictures the plain window cannot show the way the viewer
+will (see-through ones, a start-up zoom that reaches past the picture area) are left to the viewer, and
+the two windows scale the picture slightly differently, so its texture can change a little when they swap.
 
 The tests themselves are tested: 55 deliberate defects were planted one at a time in the decoders, the
 loading order, lossless saving, Google Photos matching, the app's own rules and the first-frame window.
@@ -319,8 +331,7 @@ sidecar naming variant known, split albums, duplicates, edited copies), not yet 
 from a real account. If yours trips it up, an issue with the folder listing (names only) is enough to
 fix it.
 
-Not yet tested on real Windows hardware: the first-frame window and launch times of 0.7 (use the
-benchmark above), HEIC / AVIF / RAW
+Not yet tested on real Windows hardware: how the first-frame window's swap looks, HEIC / AVIF / RAW
 development through Windows codecs, the Recycle Bin, printing, the first-run offer to become the default
 viewer, HiDPI scaling and multi-monitor window placement.
 
